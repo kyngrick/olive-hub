@@ -1786,6 +1786,67 @@ class Weather:
             text += f", {round(rain[0])} percent chance of rain"
         return text + "."
 
+    async def forecast(self, city: Optional[str] = None, italian: bool = False,
+                       days: int = 7) -> str:
+        """Speak a compact multi-day forecast for the configured or named place."""
+        if city:
+            geo = await self.geocode(city)
+            if geo is None:
+                return (f"Non trovo un luogo chiamato {city}."
+                        if italian else f"I couldn't find a place called {city}.")
+            lat, lon, _ = geo
+            resolved = city.strip().title()
+        elif self.settings.lat is not None and self.settings.lon is not None:
+            lat, lon, resolved = self.settings.lat, self.settings.lon, self.settings.city
+        else:
+            geo = await self.geocode(self.settings.city)
+            if geo is None:
+                return ("Non trovo un luogo chiamato " + self.settings.city + "."
+                        if italian else "I couldn't find a place called "
+                        + self.settings.city + ".")
+            lat, lon, resolved = geo
+        imperial = self.settings.units == "imperial"
+        params = {
+            "latitude": lat, "longitude": lon,
+            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "forecast_days": max(2, min(7, int(days))), "timezone": "auto",
+        }
+        if imperial:
+            params["temperature_unit"] = "fahrenheit"
+        try:
+            async with self.http.get(
+                "https://api.open-meteo.com/v1/forecast", params=params,
+                timeout=aiohttp.ClientTimeout(total=6),
+            ) as resp:
+                data = await resp.json()
+        except Exception as exc:
+            log.warning("forecast fetch failed: %s", exc)
+            return ("Le previsioni non rispondono in questo momento." if italian
+                    else "The forecast service isn't answering right now.")
+        daily = (data or {}).get("daily") or {}
+        highs = daily.get("temperature_2m_max") or []
+        lows = daily.get("temperature_2m_min") or []
+        rain = daily.get("precipitation_probability_max") or []
+        if not highs or not lows:
+            return ("Non riesco a leggere le previsioni." if italian
+                    else "I couldn't read the forecast data.")
+        unit = "Fahrenheit" if imperial else "Celsius"
+        items: list[str] = []
+        for index in range(min(len(highs), len(lows), 7)):
+            raw = (daily.get("time") or [])[index] if daily.get("time") else ""
+            try:
+                label = dt.date.fromisoformat(str(raw)).strftime("%a")
+            except ValueError:
+                label = "Day " + str(index + 1)
+            entry = f"{label} {round(lows[index])} to {round(highs[index])}"
+            if index < len(rain) and rain[index] is not None and rain[index] >= 40:
+                entry += f", {round(rain[index])}% rain"
+            items.append(entry)
+        if italian:
+            return f"Previsioni per {resolved} in {unit}: " + "; ".join(items) + "."
+        return f"{int(days)}-day forecast for {resolved} in {unit}: " + \
+            "; ".join(items) + "."
+
     async def sunset(self, days: int = 2) -> Optional[dt.datetime]:
         """Next local sunset as an aware datetime (uses the location's offset)."""
         lat, lon = self.settings.lat, self.settings.lon
@@ -2428,6 +2489,16 @@ class Context:
     follow_up_task: Optional[asyncio.Task] = None
     listening_duck: Optional[tuple[str, int, int]] = None  # music ducked for this turn
 
+    def close_follow_up(self) -> None:
+        """Cancel any queued mic reopen and end this conversational thread."""
+        if self.follow_up_task and not self.follow_up_task.done():
+            self.follow_up_task.cancel()
+        self.follow_up_task = None
+        self.follow_up_window = 0.0
+        self.follow_up_depth = 0
+        self.pending = None
+        self.last_intent = "close"
+
 
 Handler = Callable[[str, "re.Match[str] | None", Context], Awaitable[Reply]]
 
@@ -2527,6 +2598,18 @@ QUESTION_START = re.compile(
     re.IGNORECASE,
 )
 
+CLOSE_COMMAND = re.compile(
+    r"^(?:(?:alexa|olive|hey olive|hey alexa)[, ]+)?(?:please[, ]+)?"
+    r"(?:no(?:\s+(?:thanks|thank you|more|else|now|for now))?"
+    r"|nothing(?:\s+(?:else|more|now|for now|thanks|thank you))?"
+    r"(?:\s+(?:thanks|thank you))?"
+    r"|nope|nah|not now|that'?s all|all done|no need"
+    r"|stop listening|thank you|thanks|goodbye|bye"
+    r"|basta|non ora|no grazie)"
+    r"[\s.!?]*$",
+    re.IGNORECASE,
+)
+
 # Bare "stop" (including "Alexa stop" after the wake word) must first silence
 # an alarm, an announcement or music. Only silence ends the conversation.
 STOP_COMMAND = re.compile(
@@ -2607,20 +2690,46 @@ async def h_date(text: str, match, ctx: Context) -> Reply:
 
 
 CITY_TAIL = re.compile(
-    r"\s+(?:for|di|per)\s+(?:today|tomorrow|domani|oggi|the weekend)\s*$", re.IGNORECASE
+    r"\s+(?:for|di|per|in|a|at)?\s*(?:today|tomorrow|domani|oggi|the weekend|"
+    r"the next\s+(?:\d+|one|two|three|four|five|six|seven|ten)\s+(?:days|day|weeks|week)|"
+    r"next\s+(?:\d+|seven)\s+(?:days|day)|(?:\d+|seven)\s+day\s+forecast|"
+    r"this\s+week|the\s+week|where\s+(?:am\s+i|i\s+am)|here|near\s+me|"
+    r"my\s+(?:current\s+)?location)\s*$", re.IGNORECASE
 )
 CITY_EXTRACT = re.compile(r"\b(?:in|a|at|di|for)\s+([\w' \-]+)$", re.IGNORECASE)
+_NOT_A_CITY = {
+    "i", "am", "i am", "am i", "here", "there", "it", "that", "you",
+    "my location", "near me", "the weather", "the forecast", "next",
+    "the next", "seven days", "7 days", "this week", "the week", "for",
+    "a", "an", "at", "in", "today", "tomorrow", "domani", "oggi",
+}
+
+
+def _weather_city(text: str) -> Optional[str]:
+    """Extract a real city, ignoring 'here', 'where I am' and time phrases."""
+    remaining = CITY_TAIL.sub("", normalise(text))
+    hit = CITY_EXTRACT.search(remaining)
+    if not hit:
+        return None
+    candidate = re.sub(r"\s+", " ", hit.group(1)).strip(" ,.")
+    if len(candidate) < 3 or candidate.lower() in _NOT_A_CITY:
+        return None
+    if re.fullmatch(r"(?:\d+|one|two|three|four|five|six|seven|ten)"
+                    r"(?:\s+(?:days?|weeks?))?", candidate, re.IGNORECASE):
+        return None
+    return candidate
 
 
 async def h_weather(text: str, match, ctx: Context) -> Reply:
-    remaining = CITY_TAIL.sub("", normalise(text))
-    city = None
-    hit = CITY_EXTRACT.search(remaining)
-    if hit:
-        candidate = hit.group(1).strip()
-        if candidate and candidate not in ("the", "here"):
-            city = candidate
+    city = _weather_city(text)
     italian = _looks_italian(text) or ctx.settings.language.startswith("it")
+    low = normalise(text)
+    wants_forecast = bool(re.search(
+        r"\bforecast\b|next\s+(?:\d+|seven|one|two|three|four|five|six)\s+days?|"
+        r"(?:7|seven)[- ]day|this\s+week|settimana|previsioni", low))
+    if wants_forecast:
+        return Reply(await ctx.weather.forecast(city, italian=italian, days=7),
+                     intent="weather.forecast")
     return Reply(await ctx.weather.report(city, italian=italian), intent="weather")
 
 
@@ -6255,6 +6364,11 @@ INTENTS: list[Intent] = [
         r"\b(?:find|look for|search|show me|check)\b.*\bflights?\b",
         r"\bflights?\b.*\b(?:to|for|per)\b.*\b(?:rome|roma|next week|tomorrow)\b",
     ), h_flights),
+    Intent("weather", compile_all(
+        r"\b(weather|forecast|temperature|che tempo|meteo|piove)\b",
+        r"\b(?:how|what'?s?)\s+(?:is|the)?\s*weather\s+(?:like\s+)?"
+        r"(?:where|here|outside)\b",
+    ), h_weather),
     Intent("location", compile_all(
         r"\bwhat'?s?\s+(?:my|your|the)\s+(?:current\s+)?location\b",
         r"\bwhere\s+(?:am\s+i|are\s+we|are\s+you)\b",
@@ -6515,7 +6629,6 @@ INTENTS: list[Intent] = [
         h_volume,
     ),
     Intent("volume.get", compile_all(r"\b(what'?s the volume|quanto e il volume|che volume c'e)\b"), h_volume),
-    Intent("weather", compile_all(r"\b(weather|forecast|temperature|che tempo|meteo|piove)\b"), h_weather),
     Intent("time", compile_all(r"\b(what time is it|what'?s the time|che ore sono|che ora e|che ora Ã¨|current time)\b"), h_time),
     Intent("date", compile_all(r"\b(what'?s the date|what date|what day is it|today'?s date|che giorno|che data)\b"), h_date),
     Intent("coin", compile_all(r"\b(flip a coin|coin flip|testa o croce)\b"), h_coin),
@@ -6956,6 +7069,15 @@ class Router:
             log.info("intent=stop text=%r", clean[:80])
             return await self._run("stop", h_stop_everything, text, None)
 
+        if CLOSE_COMMAND.match(clean):
+            log.info("intent=close text=%r", clean[:80])
+            if self.ctx.settings.memory_enabled and self.ctx.memory:
+                self.ctx.memory.absorb(self.ctx.conversation.drain())
+            else:
+                self.ctx.conversation.clear()
+            self.ctx.close_follow_up()
+            return Reply("Okay.", intent="close")
+
         pending = self.ctx.pending
         if pending and float(pending.get("expires") or 0) <= time.monotonic():
             self.ctx.pending = None
@@ -7108,8 +7230,7 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
     async def reset(_request: web.Request) -> web.Response:
         """Forget the voice thread (used by dashboards and tests)."""
         ctx.conversation.clear()
-        ctx.pending = None
-        ctx.follow_up_depth = 0
+        ctx.close_follow_up()
         ctx.last_intent = ""
         return web.json_response({"ok": True})
 
@@ -7351,6 +7472,11 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
                 ctx.follow_up_depth = 0
                 log.info("silent follow-up window closed")
                 return ""
+            if ctx.follow_up_depth >= 1:
+                # Two consecutive empty ASR turns would make her say
+                # "I'm listening" repeatedly and reopen the mic again.
+                ctx.close_follow_up()
+                return ""
             ctx.follow_up_depth += 1
             ctx.last_intent = "conversation"
             convo.append("assistant", LISTENING_LINE)
@@ -7378,8 +7504,8 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
             # Nothing was playing: fall through to closing the thread.
 
         # 2b. Explicit "that's all" closes the thread.
-        if clean in {"stop", "stop listening", "that's all", "thats all", "thank you",
-                     "thanks", "never mind", "nevermind", "goodbye", "bye"}:
+        if CLOSE_COMMAND.match(clean) or clean in {
+                "stop", "stop listening", "never mind", "nevermind"}:
             convo.append("user", text)
             if settings.memory_enabled and ctx.memory:
                 ctx.memory.absorb(convo.drain())
@@ -7387,9 +7513,7 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
                 convo.clear()
             reply = "Okay."
             log.info("conversation closed by user")
-            ctx.pending = None
-            ctx.follow_up_depth = 0
-            ctx.last_intent = "close"
+            ctx.close_follow_up()
             return reply
 
         # A real turn resets the empty-turn budget.
