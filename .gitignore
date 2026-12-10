@@ -37,3 +37,6 @@ __pycache__/
 .venv/
 node_modules/
 *.py[cod]
+
+# Rockscan device baseline (local MACs/IPs only)
+rockscan_devices.json

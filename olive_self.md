@@ -29,6 +29,12 @@ details, and I keep personal data and credentials on this PC only.
 - Scheduler: alarms, reminders, timers and device routines persisted in
   `olive_schedule.json` (timezone Europe/Rome), with delivery log
   `olive_notifications.jsonl` and an audible tone before spoken alarms.
+- Rockscan: a local Wi-Fi/LAN device inventory (`rockscan.py`, baseline in
+  `rockscan_devices.json`). A ping sweep plus the ARP table finds phones,
+  laptops, TVs and printers as well as smart devices; anything whose MAC is
+  new is announced. Say "rockscan" to scan, "rockscan status" for the last
+  result, and "what devices are on the network" to list them. It also has a
+  dashboard card.
 
 ## What I know about Ricky
 - Name: Ricky ("Kyng Rick" in WhatsApp). Birthday: 29 October.
@@ -54,6 +60,8 @@ details, and I keep personal data and credentials on this PC only.
 - Added a full sleep mode (TV off, dim then off, 8 Hz tone or sleep music,
   timed stop, wake music), and fixed TV Wake-on-LAN and news playback.
 - Kept LibreEcho on 0.14.5 after 0.14.6 failed OTA twice with pending-manifest.
+- Added Rockscan, a local Wi-Fi device inventory that announces new devices
+  and lists the household's phones, TVs and appliances.
 - Wake word remains "Alexa"; a custom wake word needs approved testing.
 
 ## How to use this

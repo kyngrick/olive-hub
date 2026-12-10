@@ -475,6 +475,23 @@ async def api_latency(_request: web.Request) -> web.Response:
     return web.json_response(out)
 
 
+# ---- rockscan / Wi-Fi devices -----------------------------------------
+async def api_rockscan(request: web.Request) -> web.Response:
+    """Proxy Rockscan to the hub: GET = state + roster, POST = start a sweep."""
+    try:
+        if request.method == "POST":
+            status, data = await hub_call("POST", "/rockscan", {}, timeout=15)
+        else:
+            status, data = await hub_call("GET", "/rockscan", None, timeout=15)
+        if status != 200:
+            return web.json_response(
+                {"ok": False, "error": (data or {}).get("error") or f"hub HTTP {status}"},
+                status=502)
+        return web.json_response(data)
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+
 # ---- scheduler / notifications ----------------------------------------
 async def api_scheduler(_request: web.Request) -> web.Response:
     import olive_hub as oh
@@ -610,6 +627,8 @@ def make_app() -> web.Application:
     app.router.add_post("/api/latency", api_latency)
     app.router.add_post("/api/performance", api_performance)
     app.router.add_get("/api/scheduler", api_scheduler)
+    app.router.add_get("/api/rockscan", api_rockscan)
+    app.router.add_post("/api/rockscan", api_rockscan)
     app.router.add_get("/api/location", api_location)
     app.router.add_get("/api/trains", api_trains)
     app.router.add_post("/api/restart", api_restart)
@@ -708,6 +727,12 @@ button{cursor:pointer}button:hover{border-color:var(--accent)}button.mini{paddin
 <div id="trainresult"></div></div>
 <div class="card" id="card-scheduler" style="grid-column:1/-1"><h2>Scheduler / notifications</h2>
 <div id="schedinfo" class="dim">loadingâ€¦</div><div id="scheditems"></div><div id="schedlog"></div></div>
+<div class="card" id="card-rockscan" style="grid-column:1/-1"><h2>Rockscan Â· Wi-Fi devices</h2>
+<div id="rockinfo" class="dim">not scanned yet</div>
+<div class="bar" style="margin:8px 0"><button class="mini" onclick="runRockscan()">Scan now</button><button class="mini" onclick="loadRockscan()">Refresh</button></div>
+<div id="rockmsg" class="err"></div>
+<div id="rocklist" style="max-height:320px;overflow:auto"></div>
+<p class="note">Ping sweep + ARP, with names from the existing iot_scan report. A device is "new" when its MAC is not in rockscan_devices.json. Nothing leaves the local network.</p></div>
 <div class="card" id="card-config" style="grid-column:1/-1"><h2>Configuration (.env, secrets redacted)</h2>
 <div class="cfgsave"><input id="cfgkey" placeholder="KEY"><input id="cfgval" placeholder="new value"><button class="mini" onclick="saveConfig()">Save value</button></div>
 <div id="cfgerr" class="err"></div>
@@ -721,8 +746,8 @@ button{cursor:pointer}button:hover{border-color:var(--accent)}button.mini{paddin
 
 <script>
 const DEFAULT_COMMANDS = ".\\.venv\\Scripts\\python.exe tools\\kokoro\\test_kokoro.py\n.\\.venv\\Scripts\\python.exe tools\\kokoro\\record_and_clone.py --name Ricky\n\nAlexa clone â†’ sample â†’ \"Who is this?\" â†’ \"Ricky\"\nAlexa speak like KokoroIT / KokoroEN";
-const CARD_NAMES = {services:'Hub / services',features:'LLM / features',voice:'Voice',voicesel:'Voice picker',intents:'Intents',intentedit:'Intent editor',speaker:'Wake / mic',perf:'Performance',travel:'Travel / location',scheduler:'Scheduler / notifications',config:'Configuration',logs:'Logs',quick:'Quick commands',libreecho:'LibreEcho upgrade'};
-const DEFAULT_ORDER = ['services','features','voice','voicesel','intents','intentedit','speaker','perf','travel','scheduler','config','logs','quick','libreecho'];
+const CARD_NAMES = {services:'Hub / services',features:'LLM / features',voice:'Voice',voicesel:'Voice picker',intents:'Intents',intentedit:'Intent editor',speaker:'Wake / mic',perf:'Performance',travel:'Travel / location',scheduler:'Scheduler / notifications',rockscan:'Rockscan / Wi-Fi devices',config:'Configuration',logs:'Logs',quick:'Quick commands',libreecho:'LibreEcho upgrade'};
+const DEFAULT_ORDER = ['services','features','voice','voicesel','intents','intentedit','speaker','perf','travel','scheduler','rockscan','config','logs','quick','libreecho'];
 const DEFAULTS = {theme:'midnight',accent:'#58a6ff',interval:5,commands:DEFAULT_COMMANDS,
   show:Object.fromEntries(DEFAULT_ORDER.map(k=>[k,true])), order:DEFAULT_ORDER.slice()};
 const THEMES = {midnight:{bg:'#0d1117',card:'#161b22',fg:'#c9d1d9'},ocean:{bg:'#071a2b',card:'#0f2942',fg:'#d6e9ff'},light:{bg:'#f6f8fa',card:'#ffffff',fg:'#1f2328'},forest:{bg:'#0b1712',card:'#13251c',fg:'#d8f3e2'}};
@@ -796,7 +821,7 @@ async function login(e){
   const tok=document.getElementById('token').value.trim();
   if(!tok){showLogin('Enter the token first.');return;}
   T=tok;showLogin('Checking tokenâ€¦');
-  try{DATA=await api('/api/summary');sessionStorage.setItem('olive_token',T);hideLogin();render();await loadLogs();loadVoices();loadIntents();loadSpeaker();loadLocation();loadScheduler();}
+  try{DATA=await api('/api/summary');sessionStorage.setItem('olive_token',T);hideLogin();render();await loadLogs();loadVoices();loadIntents();loadSpeaker();loadLocation();loadScheduler();loadRockscan();}
   catch(err){T='';sessionStorage.removeItem('olive_token');showLogin('Token rejected. Check HUB_TOKEN in .env ('+err.message+').');}
 }
 async function localLogin(){
@@ -952,6 +977,47 @@ async function loadScheduler(){
       (d.deliveries||[]).slice().reverse().map(x=>'<tr><td>'+esc(x.at)+'</td><td>'+esc(x.kind)+'</td><td>'+(x.delivered?'<span class="ok">yes</span>':'<span class="bad">no</span>')+'</td><td>'+esc(x.voice)+'</td><td>'+esc(x.error||'')+'</td></tr>').join('')+'</table>';
   }catch(e){document.getElementById('schedinfo').textContent=e.message;}
 }
+// ---- rockscan / wi-fi devices ----
+let ROCKPOLL=null;
+function rockWhen(ts){
+  if(!ts)return 'never';
+  const s=Math.max(0,Math.round(Date.now()/1000-ts));
+  if(s<90)return s+'s ago';
+  if(s<5400)return Math.round(s/60)+' min ago';
+  return (s/3600).toFixed(1)+' h ago';
+}
+async function loadRockscan(){
+  const box=document.getElementById('rockmsg');
+  try{
+    const d=await api('/api/rockscan');
+    if(!d.ok)throw Error(d.error||'unavailable');
+    const devs=(d.devices||[]).slice().sort(function(a,b){return String(a.ip).localeCompare(String(b.ip),undefined,{numeric:true});});
+    const now=Date.now()/1000;
+    const recent=new Set(devs.filter(function(x){return x.first_seen&&now-x.first_seen<86400;}).map(function(x){return x.key;}));
+    document.getElementById('rockinfo').textContent=(d.running?'scanning now - ':(d.updated_at?('last scan '+rockWhen(d.updated_at)+' - '):'not scanned yet - '))+(d.total||devs.length)+' seen - '+devs.length+' known - '+(d.new||0)+' new in the last run';
+    document.getElementById('rocklist').innerHTML='<table><tr><th>IP</th><th>Name / vendor</th><th>MAC</th><th>Last seen</th></tr>'+
+      devs.map(function(x){
+        const label=((x.name||'')+(x.name&&x.vendor?' - ':'')+(x.vendor||''))||'unknown';
+        return '<tr'+(recent.has(x.key)?' style="background:rgba(63,185,80,.12)"':'')+'><td>'+esc(x.ip)+'</td><td>'+esc(label)+(recent.has(x.key)?' <span class="ok">new</span>':'')+'</td><td>'+esc(x.mac||'-')+'</td><td>'+esc(rockWhen(x.last_seen))+'</td></tr>';
+      }).join('')+'</table>';
+    box.textContent=d.error||'';
+    return d;
+  }catch(e){box.textContent=e.message;return null;}
+}
+async function runRockscan(){
+  const box=document.getElementById('rockmsg');
+  box.textContent='Scanning the Wi-Fi (about 5 seconds)...';
+  try{
+    const r=await api('/api/rockscan',{method:'POST'});
+    if(!r.ok)throw Error(r.error||'failed');
+    box.textContent=r.text||'Scanning...';
+    if(ROCKPOLL)clearInterval(ROCKPOLL);
+    ROCKPOLL=setInterval(async function(){
+      const d=await loadRockscan();
+      if(d&&!d.running){clearInterval(ROCKPOLL);ROCKPOLL=null;loadAll();}
+    },2000);
+  }catch(e){box.textContent='Failed: '+e.message;}
+}
 // ---- travel / location ----
 async function loadLocation(){
   try{const d=await api('/api/location');
@@ -1007,7 +1073,7 @@ async function loadLogs(){
 }
 async function loadAll(){
   if(!T)return;
-  try{DATA=await api('/api/summary');render();await loadLogs();}
+  try{DATA=await api('/api/summary');render();await loadLogs();if(PREFS.show.rockscan)loadRockscan();}
   catch(e){if(e.message==='unauthorized')showLogin('Session expired. Enter the token again.');}
 }
 async function restartHub(){
@@ -1019,7 +1085,7 @@ document.getElementById('logname').onchange=loadLogs;
 applyPrefs();
 if(T){
   showLogin('Checking saved tokenâ€¦');
-  api('/api/summary').then(d=>{DATA=d;hideLogin();render();loadLogs();loadVoices();loadIntents();loadSpeaker();loadLocation();loadScheduler();})
+  api('/api/summary').then(d=>{DATA=d;hideLogin();render();loadLogs();loadVoices();loadIntents();loadSpeaker();loadLocation();loadScheduler();loadRockscan();})
     .catch(()=>{T='';sessionStorage.removeItem('olive_token');showLogin('Saved token was rejected. Check HUB_TOKEN in .env.');});
 }else showLogin();
 </script></body></html>"""

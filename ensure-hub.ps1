@@ -15,6 +15,7 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $log = Join-Path $root 'hub-watchdog.log'
 $restartMarker = Join-Path $root 'restart.request'
+$dashRestartMarker = Join-Path $root 'dashboard-restart.request'
 
 function Write-Watchdog([string]$message) {
     $line = '{0:yyyy-MM-dd HH:mm:ss}  {1}' -f (Get-Date), $message
@@ -60,6 +61,21 @@ try {
     }
 
     # Local dashboard (DASH_PORT in .env, default 8767).
+    # A marker asks this task (which can stop processes an interactive shell
+    # cannot) to recycle the dashboard, e.g. after editing dashboard.py.
+    if (Test-Path $dashRestartMarker) {
+        Remove-Item $dashRestartMarker -Force -ErrorAction SilentlyContinue
+        Write-Watchdog 'dashboard restart requested; recycling the dashboard'
+        $dashPid = Get-NetTCPConnection -State Listen -LocalPort 8767 -ErrorAction SilentlyContinue |
+            Select-Object -First 1 -ExpandProperty OwningProcess
+        if ($dashPid) {
+            Stop-Process -Id $dashPid -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+        }
+        $dashOutput = & (Join-Path $root 'start-dashboard-detached.ps1') 2>&1 | Out-String
+        if ($dashOutput.Trim()) { Add-Content -Path $log -Value $dashOutput.TrimEnd() -Encoding utf8 }
+        Write-Watchdog 'dashboard restart finished'
+    }
     if (-not (Test-Listening 8767)) {
         Write-Watchdog 'Dashboard is down; starting'
         $dashOutput = & (Join-Path $root 'start-dashboard-detached.ps1') 2>&1 | Out-String

@@ -74,6 +74,10 @@ import whatsapp as whatsapp_bridge
 import voice_personas as voices
 from iot_discover import (REPORT as IOT_REPORT, known_ips as iot_known_ips,
                          new_since, run_scan as iot_run_scan, stage as iot_stage)
+try:
+    import rockscan  # LAN / Wi-Fi device baseline and "new device" detection
+except Exception:  # keep the hub usable if the file is missing
+    rockscan = None
 from messenger import send_telegram
 from music_catalog import MusicCatalog
 from memory import PermanentMemory
@@ -2881,6 +2885,9 @@ MA_HINT = re.compile(
 _BACKGROUND: set[asyncio.Task] = set()
 _SCAN_STATE: dict[str, Any] = {"running": False, "last": 0.0, "new": 0, "error": ""}
 _SCAN_TASK: Optional[asyncio.Task] = None
+_ROCKSCAN_STATE: dict[str, Any] = {"running": False, "last": 0.0, "total": 0,
+                                   "new": 0, "error": "", "new_devices": []}
+_ROCKSCAN_TASK: Optional[asyncio.Task] = None
 # Set by "clone" so the next utterance's Wyoming audio is saved as a reference.
 _VOICE_CAPTURE: dict[str, Any] = {"active": False, "chunks": [], "rate": 16000,
                                    "width": 2, "channels": 1, "path": ""}
@@ -4227,6 +4234,137 @@ async def h_iot_scan_status(text: str, match, ctx: Context) -> Reply:
                      intent="iot.scan.status")
     return Reply(f"The last scan was {age} seconds ago and found "
                  f"{_SCAN_STATE['new']} new device(s).", intent="iot.scan.status")
+
+
+def _device_label(row: dict) -> str:
+    """A short spoken label: name, vendor, or 'unknown device'."""
+    name = str(row.get("name") or "").strip()
+    vendor = str(row.get("vendor") or "").strip()
+    if name and vendor and vendor.lower() not in name.lower():
+        return f"{name} ({vendor})"
+    return name or vendor or "unknown device"
+
+
+def _rockscan_summary(result: dict) -> str:
+    new = result.get("new") or []
+    total = int(result.get("total") or 0)
+    if result.get("seeded"):
+        return (f"Rockscan saved a baseline of {total} devices on the Wi-Fi. "
+                "From now on I'll tell you when a new one appears.")
+    if new:
+        labels = ", ".join(f"{d.get('ip')} {_device_label(d)}" for d in new[:4])
+        more = f", plus {len(new) - 4} more" if len(new) > 4 else ""
+        plural = "s" if len(new) != 1 else ""
+        return (f"Rockscan found {len(new)} new device{plural} on the Wi-Fi: "
+                f"{labels}{more}. {total} devices in total.")
+    return f"Rockscan finished. {total} devices on the Wi-Fi, nothing new."
+
+
+async def _rockscan_and_report(ctx: Context) -> None:
+    global _ROCKSCAN_STATE
+    result: dict = {"ok": False}
+    try:
+        if rockscan is None:
+            raise RuntimeError("rockscan module is not installed")
+        result = await asyncio.to_thread(rockscan.scan)
+        summary = _rockscan_summary(result)
+        _ROCKSCAN_STATE["error"] = ""
+    except Exception as exc:
+        summary = "The Rockscan sweep didn't finish. " + friendly_error(exc)
+        _ROCKSCAN_STATE["error"] = str(exc)[:200]
+        log.warning("rockscan failed: %s", exc)
+    _ROCKSCAN_STATE.update(
+        running=False, last=time.time(),
+        total=int(result.get("total") or 0),
+        new=int(result.get("new_count") or 0),
+        new_devices=[{"ip": d.get("ip"), "name": d.get("name"),
+                      "vendor": d.get("vendor"), "mac": d.get("mac")}
+                     for d in (result.get("new") or [])],
+    )
+    now = time.monotonic()
+    ctx.recent_speech.append((now, summary))
+    ctx.recent_speech = [(t, s) for t, s in ctx.recent_speech if now - t < 30.0][-4:]
+    await ctx.speech.say(summary)
+
+
+async def h_rockscan(text: str, match, ctx: Context) -> Reply:
+    global _ROCKSCAN_TASK, _ROCKSCAN_STATE
+    if _ROCKSCAN_STATE["running"] and _ROCKSCAN_TASK and not _ROCKSCAN_TASK.done():
+        return Reply("Rockscan is already running; I'll report when it finishes.",
+                     intent="network.rockscan")
+    if rockscan is None:
+        return Reply("The Rockscan module isn't available.", intent="network.rockscan")
+    _ROCKSCAN_STATE.update(running=True, error="")
+    _ROCKSCAN_TASK = background(_rockscan_and_report(ctx))
+    return Reply("Scanning the Wi-Fi for new devices now. I'll tell you what I find.",
+                 intent="network.rockscan")
+
+
+async def h_rockscan_status(text: str, match, ctx: Context) -> Reply:
+    last = float(_ROCKSCAN_STATE["last"] or 0.0)
+    total = int(_ROCKSCAN_STATE["total"] or 0)
+    new = _ROCKSCAN_STATE.get("new_devices") or []
+    # The in-memory state is lost on restart; fall back to the stored baseline
+    # so "rockscan status" still answers with the last real sweep.
+    if not last and rockscan is not None:
+        try:
+            store = rockscan.roster()
+            last = float(store.get("last_scan_at") or store.get("updated_at") or 0.0)
+            rows = store.get("devices") or []
+            last_seen = set(store.get("last_seen") or [])
+            total = total or (len(last_seen) if last_seen else len(rows))
+            last_new = set(store.get("last_new") or [])
+            new = [{"ip": row.get("ip"), "name": row.get("name"),
+                    "vendor": row.get("vendor"), "mac": row.get("mac")}
+                   for row in rows if str(row.get("key")) in last_new]
+        except Exception as exc:
+            log.debug("rockscan status fallback failed: %s", exc)
+    if _ROCKSCAN_STATE["running"]:
+        return Reply("Rockscan is still running.", intent="network.rockscan.status")
+    if not last:
+        return Reply("I haven't run Rockscan yet. Say rockscan to scan the Wi-Fi.",
+                     intent="network.rockscan.status")
+    if _ROCKSCAN_STATE["error"]:
+        return Reply(f"The last Rockscan failed: {_ROCKSCAN_STATE['error'][:80]}",
+                     intent="network.rockscan.status")
+    age = int(time.time() - last)
+    when = "just now" if age < 90 else f"{age // 60} minute(s) ago"
+    if new:
+        labels = ", ".join(f"{d.get('ip')} {_device_label(d)}" for d in new[:5])
+        plural = "s" if len(new) != 1 else ""
+        return Reply(f"Last Rockscan ({when}) found {len(new)} new device{plural}: "
+                     f"{labels}. {total} devices in total.",
+                     intent="network.rockscan.status")
+    return Reply(f"Last Rockscan ({when}): {total} devices on the Wi-Fi, "
+                 "nothing new.", intent="network.rockscan.status")
+
+
+async def h_network_devices(text: str, match, ctx: Context) -> Reply:
+    if rockscan is None:
+        return Reply("The Rockscan module isn't available.", intent="network.devices")
+    try:
+        store = rockscan.roster()
+    except Exception as exc:
+        log.warning("rockscan roster failed: %s", exc)
+        return Reply("I couldn't read the device list.", intent="network.devices")
+    now = time.time()
+    rows = [row for row in (store.get("devices") or [])
+            if isinstance(row, dict) and now - float(row.get("last_seen") or 0) < 86400]
+    if not rows:
+        return Reply("I haven't scanned the Wi-Fi yet. Say rockscan first.",
+                     intent="network.devices")
+
+    def ip_key(row: dict) -> tuple:
+        try:
+            return tuple(int(part) for part in str(row.get("ip", "")).split("."))
+        except Exception:
+            return (999, 999, 999, 999)
+
+    rows.sort(key=ip_key)
+    labels = ", ".join(f"{row.get('ip')} {_device_label(row)}" for row in rows[:6])
+    more = f", and {len(rows) - 6} more" if len(rows) > 6 else ""
+    return Reply(f"{len(rows)} devices on the Wi-Fi: {labels}{more}.",
+                 intent="network.devices")
 
 
 async def h_places(text: str, match, ctx: Context) -> Reply:
@@ -6063,6 +6201,39 @@ INTENTS: list[Intent] = [
         r"\bchi\s+sei\b|\bcosa\s+puoi\s+fare\b|\bcosa\s+sai\s+di\s+me\b",
     ), h_self_about),
     Intent("help", compile_all(r"\b(help|what can you do|cosa sai fare|aiuto)\b"), h_help),
+    # Rockscan: general Wi-Fi/LAN discovery (phones, laptops, TVs, printers)
+    # Must come before iot.scan, whose patterns also match "scan the network".
+    # Status comes first so "rockscan status" is not read as a new sweep.
+    Intent("network.rockscan.status", compile_all(
+        r"\brock\s*(?:scan|skan|scam|skin)\b.*\b(?:status|result|results|last|report)\b",
+        r"\b(?:last|previous)\b.*\brock\s*(?:scan|skan|scam|skin)\b"
+        r".*\b(?:result|results|report|found)\b",
+        r"\b(?:what|which)\b.*\bnew\b.*\b(?:devices?|clients?)\b.*\b(?:did|have)\b"
+        r".*\b(?:find|found|scan)\b",
+    ), h_rockscan_status),
+    Intent("network.rockscan", compile_all(
+        r"^\s*(?:hey\s+)?(?:olive[, ]+)?rock\s*(?:scan|skan|scam|skin)"
+        r"(?:\s+(?:now|please|the\s+wi-?fi|wi-?fi|network|lan))?\s*$",
+        r"\brock\s*(?:scan|skan|scam|skin)\b",
+        r"\b(?:find|discover|detect|look for|scan (?:for)?)\b.*\bnew\b"
+        r".*\b(?:devices?|phones?|laptops?|tvs?|printers?|clients?)\b",
+        r"\b(?:find|discover|detect|scan (?:for)?)\b.*\b(?:devices?|phones?|clients?)\b"
+        r".*\b(?:wi-?fi|network|lan)\b",
+        r"\b(?:any|what|which)\b.*\bnew\b.*\b(?:devices?|phones?|clients?)\b"
+        r".*\b(?:wi-?fi|network|lan|connected)\b",
+        r"\bwho(?:'s| is| are)?\s+(?:new\s+)?(?:on|joined|connected to)\b"
+        r".*\b(?:wi-?fi|network|lan)\b",
+        r"\b(?:new|unknown)\s+(?:wi-?fi\s+)?(?:devices?|clients?)\b",
+        r"\b(?:nuov[oi]|nuove)\s+dispositiv[oi]\b.*\b(?:rete|wifi|wi-fi)\b",
+        r"\b(?:chi|cosa)\b.*\b(?:nuov|collegat)\w*\b.*\b(?:rete|wifi)\b",
+    ), h_rockscan),
+    Intent("network.devices", compile_all(
+        r"\b(?:list|show|what|which)\b.*\b(?:devices?|clients?|hosts?)\b.*\b(?:on|in)\b"
+        r".*\b(?:network|lan|wi-?fi|house|home)\b",
+        r"\bwhat'?s\s+on\s+(?:my|the)\s+(?:network|lan|wi-?fi)\b",
+        r"\bnetwork\s+(?:inventory|devices|clients)\b",
+        r"\b(?:chi|quali)\b.*\b(?:dispositivi|clienti)\b.*\b(?:rete|wifi)\b",
+    ), h_network_devices),
     Intent("iot.scan", compile_all(
         r"\b(?:find|scan (?:for|the)?|look for|discover)\b.*\b(?:new\s+)?(?:devices?|lights?|bulbs?|things)\b",
         r"\b(?:scan|search)\b.*\b(?:network|lan|local network)\b",
@@ -7197,6 +7368,8 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
                 "scheduled_items": len(ctx.scheduler.items),
                 "scheduled_routines": len(ctx.scheduler.list("routine")),
                 "iot_scan": dict(_SCAN_STATE),
+                "rockscan": {key: _ROCKSCAN_STATE[key]
+                             for key in ("running", "last", "total", "new", "error")},
                 "voice": {"active": voices.active()[0],
                           "personas": list(voices.all_personas()),
                           "capture": {"armed": _VOICE_CAPTURE["active"],
@@ -7239,6 +7412,42 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
         reply = await h_iot_scan("", None, ctx)
         return web.json_response({"ok": True, "text": reply.text,
                                   "running": _SCAN_STATE["running"]})
+
+    async def rockscan_get(_request: web.Request) -> web.Response:
+        """Rockscan state plus the stored device roster (no network I/O)."""
+        devices: list = []
+        store: dict = {}
+        if rockscan is not None:
+            try:
+                store = await asyncio.to_thread(rockscan.roster)
+                devices = store.get("devices") or []
+            except Exception as exc:
+                log.debug("rockscan roster read failed: %s", exc)
+        return web.json_response({
+            "ok": rockscan is not None,
+            "running": _ROCKSCAN_STATE["running"],
+            "last": _ROCKSCAN_STATE["last"],
+            "total": _ROCKSCAN_STATE["total"] or (len(store.get("last_seen") or [])
+                                                  if store.get("last_seen") else len(devices)),
+            "new": _ROCKSCAN_STATE["new"],
+            "error": _ROCKSCAN_STATE["error"],
+            "new_devices": _ROCKSCAN_STATE.get("new_devices") or [],
+            "updated_at": store.get("updated_at") or 0,
+            "scans": store.get("scans") or 0,
+            "devices": devices,
+        })
+
+    async def rockscan_post(_request: web.Request) -> web.Response:
+        """Start a Rockscan sweep and return the current state immediately."""
+        reply = await h_rockscan("", None, ctx)
+        return web.json_response({
+            "ok": True, "text": reply.text,
+            "running": _ROCKSCAN_STATE["running"],
+            "last": _ROCKSCAN_STATE["last"],
+            "total": _ROCKSCAN_STATE["total"],
+            "new": _ROCKSCAN_STATE["new"],
+            "error": _ROCKSCAN_STATE["error"],
+        })
 
     async def memory_get(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "enabled": settings.memory_enabled,
@@ -7815,6 +8024,8 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
     app.router.add_post("/v1/chat/completions", chat)
     app.router.add_post("/reset", reset)
     app.router.add_post("/scan", scan)
+    app.router.add_get("/rockscan", rockscan_get)
+    app.router.add_post("/rockscan", rockscan_post)
     app.router.add_post("/restart", restart)
     app.router.add_get("/memory", memory_get)
     app.router.add_post("/memory", memory_post)
