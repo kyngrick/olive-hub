@@ -187,6 +187,8 @@ voice-cloning options and a full feature audit, see
 | POST | `/command` | `{"text": "..."}` — routes and **speaks** the answer |
 | POST | `/restart` | reload the hub with the current code (detached helper) |
 | POST | `/scan` | start a background LAN device scan (see `FEATURE-BUILD-2026-11-22.md`) |
+| GET | `/rockscan` | Rockscan state plus the stored device roster (no network I/O) |
+| POST | `/rockscan` | start a Rockscan sweep; replies immediately, reports when done |
 | GET | `/memory` | permanent memory: facts, notes, recent topics |
 | POST | `/memory` | `{"key": "...", "value": "..."}` or `{"note": "..."}` |
 | DELETE | `/memory` | `?key=...` forgets one entry; no key clears everything |
@@ -301,6 +303,24 @@ curl.exe -s -X POST localhost:8765/memory -H "X-Olive-Token: <token>" `
 | `send a telegram saying ...` | Telegram bot message (needs token + chat id) |
 | `remember my sister is Anna` | stored in `olive_memory.json` and used by the LLM |
 | `what is my birthday` | reads it back |
+
+### Wi-Fi devices (Rockscan)
+
+Rockscan is a thin local layer over `iot_scan.py`: a ping sweep plus the ARP
+table inventories every phone, TV, printer and smart device on the home
+`/24`. The MAC is the identity, stored in the gitignored
+`rockscan_devices.json`; anything new is announced once.
+
+| You say | What happens |
+|---|---|
+| `rockscan` / `rock scan now` | sweeps the Wi-Fi and speaks new devices + total |
+| `find new wifi devices` / `any new devices on the wifi` | same sweep |
+| `rockscan status` / `what new devices did you find` | reads the last result, no sweep |
+| `what devices are on the network` / `list the devices on my wifi` | lists the last 24 h of devices |
+| `chi si è collegato al wifi` | same, in Italian |
+
+The dashboard has a matching card with the device table, the last scan time
+and a "Scan now" button.
 | `what do you remember about me` | lists stored facts and notes |
 
 Reminders and alarms survive a restart (`olive_schedule.json`); only future

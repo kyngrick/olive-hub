@@ -18,7 +18,7 @@ and more.
 - **Local intents first**: time, date, weather, maths, timers, alarms, reminders,
   news, calendar, shopping list, jokes, quotes, unit/currency conversion,
   TV control, local lights, radio/Music Assistant, YouTube on TV, flights,
-  restaurants, and WhatsApp messaging.
+  restaurants, WhatsApp messaging, and local Wi-Fi device discovery (Rockscan).
 - **Cloud AI only as fallback** (Groq by default; Ollama/OpenAI configurable).
 - **Conversation**: 2-minute follow-up thread with echo guard and mic reopen.
 - **Memory**: facts/notes/topics that survive restarts, in a local JSON file.
