@@ -85,6 +85,7 @@ from news import search_news
 from personal_facts import PersonalFacts
 from tv import TvControl
 from iot import IotRegistry
+from camera import Camera, CameraUnavailable
 
 SCHEDULE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "olive_schedule.json")
 DELIVERY_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "olive_notifications.jsonl")
@@ -323,6 +324,12 @@ class Settings:
     tv_mac: str = ""                  # for Wake-on-LAN when the TV is fully off
     adb_path: str = ""                # empty = find "adb" on PATH
 
+    # Camera on the TV: the IPC has no RTSP/ONVIF, so the hub serves an HLS
+    # page and the TV browser opens it (see camera.py).
+    camera_stream_url: str = ""       # fixed HLS/MP4 URL; skips the Tuya API
+    camera_name: str = "camera"       # Tuya device name to allocate a stream for
+    camera_device_id: str = ""        # optional: pin the Tuya device id
+
     @classmethod
     def from_env(cls) -> "Settings":
         # Reuse the LLM keys the existing project already has, so the hub works
@@ -404,6 +411,9 @@ class Settings:
             tv_adb_port=env_int("TV_ADB_PORT", 5555),
             tv_mac=env_str("TV_MAC", ""),
             adb_path=env_str("ADB_PATH", ""),
+            camera_stream_url=env_str("CAMERA_STREAM_URL", env_str("OLIVE_CAMERA_URL", "")),
+            camera_name=env_str("CAMERA_NAME", "camera"),
+            camera_device_id=env_str("CAMERA_DEVICE_ID", ""),
         )
 
 
@@ -2516,6 +2526,7 @@ class Context:
     iot: IotRegistry
     places: Optional["Places"] = None
     shopping: Optional["ShoppingList"] = None
+    camera: Optional["Camera"] = None
     paused_station: Optional[str] = None  # live radio stopped by "pause"
     conversation: Conversation = field(default_factory=Conversation)
     pending: Optional[dict[str, Any]] = None  # clarification awaiting an answer
@@ -5767,6 +5778,32 @@ async def h_tv_launch(text: str, match, ctx: Context) -> Reply:
     return Reply(result.message, intent="tv.app")
 
 
+async def h_camera_show(text: str, match, ctx: Context) -> Reply:
+    """Open the hub's /camera page in the TV browser.
+
+    The camera has no RTSP/ONVIF listener, so the picture comes from the Tuya
+    cloud stream; resolve that URL first so a failure is spoken instead of
+    leaving an empty page on the TV.
+    """
+    if ctx.camera is None:
+        return Reply("The camera page is not set up yet.", intent="camera.show")
+    try:
+        await ctx.camera.stream_url()
+    except CameraUnavailable as exc:
+        return Reply(str(exc), intent="camera.show")
+    result = await ctx.tv.adb_view_url(ctx.camera.page_url,
+                                       package="com.homwee.pango.browser")
+    if not result.ok:
+        return Reply(result.message, intent="camera.show")
+    name = str(getattr(ctx.settings, "camera_name", "") or "the camera").strip()
+    return Reply(f"Showing {name} on the TV.", intent="camera.show")
+
+
+async def h_camera_hide(text: str, match, ctx: Context) -> Reply:
+    result = await ctx.tv.adb_key("KEYCODE_HOME")
+    return Reply("Closed the camera on the TV.", intent="camera.hide")
+
+
 async def h_help(text: str, match, ctx: Context) -> Reply:
     return Reply(
         "I can do time, date, weather, news, calendar, radio, volume, timers, alarms, "
@@ -6405,6 +6442,24 @@ INTENTS: list[Intent] = [
         # A "music video" request means YouTube even when the word is omitted.
         r"\b(?:play|show me|watch|find|put on|riproduci)\b.*\b(?:music\s+)?videos?\b",
     ), h_youtube),
+    Intent(
+        "camera.show",
+        compile_all(
+            r"\b(?:show|display|watch|view|see|look at|open|put|metti|mostra|guarda|vedi|apri)\b.*"
+            r"\b(?:camera|cam|telecamera|webcam)\b.*\b(?:tv|tele|televisore|television)\b",
+            r"\b(?:camera|cam|telecamera)\b.*\b(?:on|sulla|sul|alla|al)\s+"
+            r"(?:the\s+)?(?:tv|tele|televisore|television)\b",
+        ),
+        h_camera_show,
+    ),
+    Intent(
+        "camera.hide",
+        compile_all(
+            r"\b(?:close|hide|stop|remove|chiudi|togli|spegni)\b.*\b(?:camera|cam|telecamera)\b.*"
+            r"\b(?:tv|tele|televisore|television)\b",
+        ),
+        h_camera_hide,
+    ),
     Intent(
         "tv.play",
         compile_all(
@@ -7363,7 +7418,10 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
         if (settings.hub_token
                 and request.path not in ("/health", "/alert-tone.wav",
                                          "/timer-tone.wav", "/binaural.mp3")
-                and not request.path.startswith("/yt/")):
+                and not request.path.startswith("/yt/")
+                # The TV browser cannot send a token; /camera only exposes the
+                # stream to the LAN, same as /yt/ above.
+                and not request.path.startswith("/camera")):
             header = request.headers.get("X-Olive-Token") or ""
             auth = request.headers.get("Authorization") or ""
             bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
@@ -7397,6 +7455,7 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
                 "speaker": settings.speaker_url,
                 "home_assistant": bool(ctx.ha.enabled),
                 "tuya": bool(ctx.tuya.enabled),
+                "camera": ctx.camera.status() if ctx.camera else {},
                 "local_iot": ctx.iot.counts() if ctx.iot else {},
                 "llm": bool(settings.llm_url),
                 "llm_model": settings.llm_model,
@@ -8044,6 +8103,10 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
     app.router.add_get("/binaural.mp3", binaural_route)
     app.router.add_get("/yt/{token}", yt_proxy_route)
     app.router.add_get("/music-health", music_health_route)
+
+    # Live camera page for the TV (see camera.py) and its Tuya HLS URL.
+    ctx.camera = Camera(settings, ctx.tuya, port=settings.hub_port)
+    ctx.camera.register(app)
     async def intents_reload(_request: web.Request) -> web.Response:
         """Re-read custom_intents.json and apply atomically, with rollback."""
         global CUSTOM_INTENTS, DISABLED_INTENTS
