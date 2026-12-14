@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 Olive Hub â€” voice / music / automation orchestrator for the LibreEcho speaker.
 
@@ -126,6 +126,22 @@ logging.basicConfig(
     format="%(asctime)s [OLIVE-HUB] %(levelname)s: %(message)s",
 )
 log = logging.getLogger("olive-hub")
+
+
+class _ClientDisconnectFilter(logging.Filter):
+    """Drop the harmless traceback aiohttp logs when a speaker hangs up.
+
+    LibreEcho abandons a slow /v1/chat/completions stream instead of waiting,
+    so aiohttp's server logger reports ClientConnectionResetError even though
+    the hub handled the turn correctly. Real server errors still pass through.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        return not isinstance(exc, (ConnectionResetError, aiohttp.ClientConnectionError))
+
+
+logging.getLogger("aiohttp.server").addFilter(_ClientDisconnectFilter())
 
 FASTPATH_PREFIX = "__FASTPATH__:"
 
@@ -299,8 +315,9 @@ class Settings:
     # TV: Chromecast for media, ADB for Android TV power/apps
     tv_enabled: bool = True
     tv_cast_name: str = ""            # fuzzy name, e.g. "living room"
+    tv_cast_host: str = ""            # direct IP: mDNS is blocked on some LANs
     tv_discovery_timeout: float = 8.0
-    tv_cache_seconds: float = 60.0
+    tv_cache_seconds: float = 300.0
     tv_adb_host: str = ""             # empty = use the cast device's IP
     tv_adb_port: int = 5555
     tv_mac: str = ""                  # for Wake-on-LAN when the TV is fully off
@@ -380,8 +397,9 @@ class Settings:
             ma_enabled=env_bool("MA_ENABLED", False),
             tv_enabled=env_bool("TV_ENABLED", True),
             tv_cast_name=env_str("TV_CAST_NAME", ""),
+            tv_cast_host=env_str("TV_CAST_HOST", env_str("TV_ADB_HOST", "")),
             tv_discovery_timeout=float(env_str("TV_DISCOVERY_TIMEOUT", "8")),
-            tv_cache_seconds=float(env_str("TV_CACHE_SECONDS", "60")),
+            tv_cache_seconds=float(env_str("TV_CACHE_SECONDS", "300")),
             tv_adb_host=env_str("TV_ADB_HOST", ""),
             tv_adb_port=env_int("TV_ADB_PORT", 5555),
             tv_mac=env_str("TV_MAC", ""),
@@ -1338,18 +1356,32 @@ class Speech:
             if recent < ANNOUNCE_SETTLE:
                 await asyncio.sleep(ANNOUNCE_SETTLE - recent)
             spoken = False
-            for attempt in (1, 2):
+            for attempt in range(3):
                 try:
                     await self.device.announce(text)
                     spoken = True
                     break
                 except Exception as exc:
-                    if attempt == 1 and "501" in str(exc):
-                        log.info("device refused the announcement, retrying once")
-                        await asyncio.sleep(1.0)
+                    # The speaker briefly refuses connections while its web
+                    # service restarts (e.g. right after a stream change).
+                    # That is a fast failure, so retrying is cheap; a timeout
+                    # is not, and is left to the caller's own budget.
+                    retryable = (
+                        attempt < 2
+                        and (isinstance(exc, (aiohttp.ClientConnectionError, OSError))
+                             or "refused" in str(exc).lower()
+                             or "501" in str(exc))
+                    )
+                    if retryable:
+                        log.info("announce attempt %d failed (%s: %s); retrying",
+                                 attempt + 1, type(exc).__name__, exc)
+                        await asyncio.sleep(0.8 if attempt == 0 else 1.8)
                     else:
-                        # A failed announcement must never break the caller's HTTP response.
-                        log.warning("announce failed: %s", exc)
+                        # A failed announcement must never break the caller's
+                        # HTTP response.
+                        log.warning("announce failed (%s: %s)",
+                                    type(exc).__name__, exc)
+                        break
             if not spoken and station:
                 # A broken TTS attempt stops the stream; put the radio back on.
                 log.info("resuming %s after failed announcement", station)
@@ -1439,7 +1471,8 @@ class Speech:
             else:
                 log.info("volume changed during command (%s); keeping user's choice", current)
         except Exception as exc:
-            log.warning("listening duck restore failed: %s", exc)
+            log.warning("listening duck restore failed (%s: %r)",
+                        type(exc).__name__, exc)
         finally:
             if self._pending == restore:
                 self._pending = None
@@ -2656,13 +2689,20 @@ NOISE_TRANSCRIPTS = re.compile(
     r"^\s*(?:that'?s (?:the )?(?:end of the sentence|system)|"
     r"(?:thank you|thanks) for watching|please (?:like and )?subscribe|"
     r"(?:like and )?(?:subscribe|share)(?: to (?:my|the) channel)?|"
-    r"see you (?:next time|in the next video)|bye bye|the end)\s*[.!?]*\s*$",
+    r"see you (?:next time|in the next video)|bye bye|the end)\s*[.!?]*\s*$"
+    # Whisper also transcribes YouTube/radio outros in the middle of a longer
+    # line, e.g. "Please Like, ... thanks for watching!". Those are media
+    # audio, never something the user asked Olive.
+    r"|\b(?:thanks? (?:you )?for watching|please (?:like|share)(?:,? and)? "
+    r"(?:subscribe|share)|like and subscribe|subscribe to (?:my|the) channel|"
+    r"see you (?:next time|in the next video)|amara\.org)\b",
     re.IGNORECASE,
 )
 
 
 def is_noise_transcript(text: str) -> bool:
-    return bool(NOISE_TRANSCRIPTS.match(text or ""))
+    # search(), not match(): Whisper inserts outros mid-line.
+    return bool(NOISE_TRANSCRIPTS.search(text or ""))
 
 
 async def h_time(text: str, match, ctx: Context) -> Reply:
@@ -7539,27 +7579,33 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
 
     async def write_sse(request: web.Request, model: str, content: str) -> web.StreamResponse:
         resp = sse_response(model, content)
-        await resp.prepare(request)
-        start = {"id": "chatcmpl-olive-chunk", "object": "chat.completion.chunk",
-                 "created": int(time.time()), "model": model,
-                 "choices": [{"index": 0,
-                              "delta": {"role": "assistant", "content": ""},
-                              "finish_reason": None}]}
-        await resp.write(f"data: {json.dumps(start)}\n\n".encode())
-        words = content.split()
-        chunk: list[str] = []
-        for word in words:
-            chunk.append(word)
-            if len(chunk) >= 4:
-                await _emit(request, resp, model, " ".join(chunk) + " ")
-                chunk = []
-        if chunk:
-            await _emit(request, resp, model, " ".join(chunk))
-        done = {"id": "chatcmpl-olive-chunk", "object": "chat.completion.chunk",
-                "created": int(time.time()), "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
-        await resp.write(f"data: {json.dumps(done)}\n\ndata: [DONE]\n\n".encode())
-        await resp.write_eof()
+        # The speaker closes the HTTP stream when it gives up waiting for a
+        # slow turn. That is normal, and must not surface as a hub traceback.
+        try:
+            await resp.prepare(request)
+            start = {"id": "chatcmpl-olive-chunk", "object": "chat.completion.chunk",
+                     "created": int(time.time()), "model": model,
+                     "choices": [{"index": 0,
+                                  "delta": {"role": "assistant", "content": ""},
+                                  "finish_reason": None}]}
+            await resp.write(f"data: {json.dumps(start)}\n\n".encode())
+            words = content.split()
+            chunk: list[str] = []
+            for word in words:
+                chunk.append(word)
+                if len(chunk) >= 4:
+                    await _emit(request, resp, model, " ".join(chunk) + " ")
+                    chunk = []
+            if chunk:
+                await _emit(request, resp, model, " ".join(chunk))
+            done = {"id": "chatcmpl-olive-chunk", "object": "chat.completion.chunk",
+                    "created": int(time.time()), "model": model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            await resp.write(f"data: {json.dumps(done)}\n\ndata: [DONE]\n\n".encode())
+            await resp.write_eof()
+        except (ConnectionResetError, aiohttp.ClientConnectionError) as exc:
+            log.info("chat client disconnected during the stream (%s)",
+                     type(exc).__name__)
         return resp
 
     async def _emit(request: web.Request, resp: web.StreamResponse, model: str, text: str) -> None:
@@ -7884,7 +7930,7 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
                     await asyncio.sleep(max(1.0, settings.follow_up_delay + 12.0))
                 else:
                     await asyncio.sleep(1.0)
-                await speech.restore_duck(ctx.listening_duck)
+                await ctx.speech.restore_duck(ctx.listening_duck)
                 ctx.listening_duck = None
             background(restore_music())
 

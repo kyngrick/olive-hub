@@ -127,6 +127,21 @@ class TvControl:
     def _enabled(self) -> bool:
         return bool(self.settings.tv_enabled)
 
+    def _known_hosts(self) -> list[str]:
+        """Direct cast hosts, used when mDNS is filtered on the LAN.
+
+        The Starlink + range-extender setup drops multicast, so discovery
+        never answers even though the TV's cast ports are open.  A configured
+        address lets pychromecast connect to the TV directly.
+        """
+        raw = str(getattr(self.settings, "tv_cast_host", "") or "").strip()
+        hosts: list[str] = []
+        for part in re.split(r"[,;\s]+", raw):
+            part = part.strip()
+            if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", part) and part not in hosts:
+                hosts.append(part)
+        return hosts
+
     def _discover_sync(self) -> list[CastDevice]:
         import pychromecast
 
@@ -138,7 +153,11 @@ class TvControl:
             except Exception:
                 pass
             self._browser = None
-        casts, browser = pychromecast.get_chromecasts(timeout=self.settings.tv_discovery_timeout)
+        known = self._known_hosts()
+        casts, browser = pychromecast.get_chromecasts(
+            known_hosts=known or None,
+            timeout=self.settings.tv_discovery_timeout,
+        )
         self._browser = browser
         devices: list[CastDevice] = []
         for cast in casts:
@@ -233,12 +252,10 @@ class TvControl:
         if cast is None:
             return None, device
         try:
-            for _ in range(10):
-                if getattr(cast, "status", None) is not None:
-                    break
-                await asyncio.sleep(0.2)
-            # ``status`` can arrive while the control socket is still opening.
-            await asyncio.to_thread(cast.wait, 5.0)
+            # get_chromecasts(blocking=True) normally returns a ready device;
+            # only wait when its status has not arrived yet.
+            if getattr(cast, "status", None) is None:
+                await asyncio.to_thread(cast.wait, 5.0)
         except Exception:
             pass
         return cast, device
@@ -461,14 +478,16 @@ class TvControl:
         if not target:
             return False, "I don't know the TV's IP address."
         # "adb connect" can report success while get-state briefly still says
-        # "device not found". Retry a couple of times before giving up.
-        for attempt in range(3):
+        # "device not found". Retry a couple of times before giving up, but
+        # keep each probe short: a sleeping TV can make adb hang for seconds.
+        state = "unknown"
+        for attempt in range(2):
             await asyncio.to_thread(self._adb_sync, binary, "connect", target)
-            code, out = await self._adb("get-state", host=host, timeout=8)
+            code, out = await self._adb("get-state", host=host, timeout=4)
             state = out.strip().splitlines()[-1] if out.strip() else "unknown"
             if state.startswith("device"):
                 break
-            await asyncio.sleep(1 + attempt)
+            await asyncio.sleep(0.4 + attempt * 0.6)
         if state.startswith("device"):
             self._adb_ready = True
             self._learn_mac(host)
@@ -670,16 +689,35 @@ class TvControl:
         log.info("tv: sent Wake-on-LAN for %s via %s", mac, local_ip or "default")
         return TvResult(True, f"Sent a wake signal to the TV ({mac}).")
 
+    async def _wakefulness(self, host: str) -> str:
+        """Android's real power state: "awake", "asleep", "dozing", ...
+
+        ADB answers while the panel is still asleep, so connectivity alone
+        must never be read as "the TV is on".
+        """
+        code, out = await self._adb("shell", "dumpsys", "power", host=host,
+                                    timeout=10.0)
+        if code != 0:
+            return ""
+        hit = re.search(r"mWakefulness=(\w+)", out)
+        return hit.group(1).lower() if hit else ""
+
     async def _wait_awake(self, seconds: float = 25.0) -> bool:
-        """Poll ADB until the TV has finished booting after a wake signal."""
+        """Poll until Android reports Awake after a wake signal."""
         host = await self._adb_host_for_cast()
+        if not host:
+            return False
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            if host and await self._port_open(host):
-                ok, _problem = await self._adb_connect(host)
-                if ok:
+            if await self._port_open(host) and await self._adb_connect(host):
+                state = await self._wakefulness(host)
+                if state == "awake":
                     return True
-            await asyncio.sleep(2)
+                if not state:
+                    # Some builds hide the state; connectivity is the best
+                    # signal available, but never claim it when Asleep.
+                    return True
+            await asyncio.sleep(1.5)
         return False
 
     async def ensure_awake(self) -> TvResult:
@@ -703,25 +741,53 @@ class TvControl:
 
     async def power_on(self) -> TvResult:
         host = await self._adb_host_for_cast()
-        if host and await self._port_open(host):
+        if host:
+            # Try ADB even when the TCP probe fails: a sleeping TV can drop
+            # the port briefly while Android is still reachable.
             ok, _problem = await self._adb_connect(host)
             if ok:
-                for key in ("wake", "power"):
-                    code, _out = await self._adb("shell", "input", "keyevent",
-                                                 str(KEYCODES[key]), host=host)
-                    if code == 0:
-                        return TvResult(True, "Turned on the TV.")
+                if await self._wakefulness(host) == "awake":
+                    return TvResult(True, "The TV is already on.")
+                # A sleeping Android TV can take ~14 s to answer a remote key
+                # over ADB. Give that single key enough time instead of
+                # abandoning it and paying for WoL and cast retries as well.
+                code, _out = await self._adb("shell", "input", "keyevent",
+                                             str(KEYCODES["wake"]), host=host,
+                                             timeout=20.0)
+                if code == 0 and await self._wait_awake(20.0):
+                    return TvResult(True, "Turned on the TV.")
+                code, _out = await self._adb("shell", "input", "keyevent",
+                                             str(KEYCODES["power"]), host=host,
+                                             timeout=8.0)
+                if code == 0 and await self._wait_awake(10.0):
+                    return TvResult(True, "Turned on the TV.")
+        # The cast receiver usually answers in standby and wakes the panel via
+        # HDMI-CEC. Try it before Wake-on-LAN (which can take 25 s to confirm).
+        if host and await self._port_open(host, 8009):
+            result = await self.wake()
+            if result.ok and await self._wait_awake(15.0):
+                return result
         # No ADB port: the TV is in standby. WoL must be sent from the LAN
-        # interface, then we wait for ADB to come back before reporting success.
+        # interface, then we wait for the screen to actually come on.
         wol = await self.wake_on_lan()
-        if wol.ok and await self._wait_awake():
-            return TvResult(True, "Turned on the TV with Wake-on-LAN.")
+        if wol.ok:
+            if await self._wait_awake(25.0):
+                return TvResult(True, "Turned on the TV with Wake-on-LAN.")
+            # WoL often restores only the network stack. With ADB back, one
+            # more wake key can bring the panel up.
+            if host and await self._adb_connect(host):
+                code, _out = await self._adb("shell", "input", "keyevent",
+                                             str(KEYCODES["wake"]), host=host,
+                                             timeout=20.0)
+                if code == 0 and await self._wait_awake(15.0):
+                    return TvResult(True, "Turned on the TV.")
         result = await self.ensure_awake()
-        if result.ok:
+        if result.ok and await self._wait_awake(10.0):
             return result
         if wol.ok:
-            return TvResult(False, "I sent the wake signal but the TV didn't come online. "
-                                   "Some TVs only accept Wake-on-LAN over Ethernet.")
+            return TvResult(False, "I sent the wake signal but the TV's screen "
+                                   "did not come on. Some TVs only accept "
+                                   "Wake-on-LAN over Ethernet.")
         return result
 
     async def power_off(self) -> TvResult:

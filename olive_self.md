@@ -11,7 +11,8 @@ details, and I keep personal data and credentials on this PC only.
 ## How I am built
 - Hub: `olive_hub.py`, port 8765; dashboard: `dashboard.py`, port 8767,
   token-protected at http://127.0.0.1:8767/.
-- Voice: Wyoming ASR proxy (Whisper), Kokoro/Omnivoice TTS; wake word "Alexa".
+- Voice: Wyoming ASR proxy (faster-whisper `base`, int8 + VAD, with
+  openai-whisper fallback), Kokoro/Omnivoice TTS; wake word "Alexa".
 - LLM: local/OpenRouter-style fast preset `qwen/qwen3.8-27b` with fallback
   `openai/gpt-oss-20b`. Voice replies use the "this is ricky" persona.
 - Intents: 120+ built-in intents plus hot-reloadable `custom_intents.json`.

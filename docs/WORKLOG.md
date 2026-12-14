@@ -21,7 +21,7 @@ restart everything.
 | LLM | Groq `openai/gpt-oss-120b`, fallback `openai/gpt-oss-20b` |
 | Music | named stations via Music Assistant (`RADIO_PREFER_MA=1`), native fallback |
 | Memory | `olive_memory.json` — facts + notes + topics (only `birthday` today) |
-| TV | Bedroom TV `192.168.1.41`, Chromecast + ADB; MAC `ec:9c:32:72:9a:67` learned for Wake-on-LAN; full YouTube control |
+| TV | Bedroom TV `192.168.1.41`, Chromecast + ADB; MAC address learned locally for Wake-on-LAN; full YouTube control |
 | Local IoT | `iot.py` + `iot_keys.json` — **1 active**: kitchen light `192.168.1.179` |
 | Key helper | `tuya-local-key` container on `127.0.0.1:8010` (QR login, no paid project) |
 | Auto-start | Task **Olive Hub** S4U/Limited — logon + 5-minute watchdog; `POST /restart` for reloads |
@@ -251,9 +251,9 @@ restart everything.
 
 ## 2026-11-23 18:00 — full TV control, YouTube playback, alarm misroute
 
-- TV: added Wake-on-LAN with auto-learned MAC (`tv_mac.json`, learned
-  `ec:9c:32:72:9a:67`), `ensure_awake()` used by YouTube so media commands work
-  with the screen off, ADB connect retries, reliable power on/off. Verified
+- TV: added Wake-on-LAN with auto-learned MAC address (`tv_mac.json`),
+  `ensure_awake()` so media commands work with the screen off, ADB connect
+  retries, reliable power on/off. Verified
   off→on, on→off, and off→YouTube (TV focus became the YouTube app).
 - YouTube: `h_youtube` now handles "show me … on youtube" and "… music video"
   without the word YouTube, extracts clean search queries, wakes the TV,

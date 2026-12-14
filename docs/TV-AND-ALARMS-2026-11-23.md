@@ -16,8 +16,8 @@ Built and verified 23 Nov 2026.
 The TV's MAC is **learned automatically** on the next successful ADB
 connection and cached in `tv_mac.json` next to `tv.py`. It can also be set
 explicitly with `TV_MAC=xx:xx:xx:xx:xx:xx` in `.env` (editable from the
-dashboard's Configuration card). On this machine it learned
-`ec:9c:32:72:9a:67` for `192.168.1.41`.
+dashboard's Configuration card). On this machine it learned the TV's MAC
+address at runtime for `192.168.1.41`.
 
 `adb_view_url()` (used by YouTube) now calls `ensure_awake()` first, so a media
 command works when the screen is off.

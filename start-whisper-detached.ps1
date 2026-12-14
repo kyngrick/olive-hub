@@ -2,9 +2,11 @@
 # Safe to call repeatedly: an already-listening server is never killed.
 # Logs: whisper.log / whisper.err; progress is appended to restart-progress.log.
 $env:TQDM_DISABLE = '1'   # keep whisper.err free of progress bars
-# Multilingual "tiny" is ~4x faster than "base" on this CPU while still
-# handling Italian commands; the hub's ASR timeout is 15 seconds.
-$env:WHISPER_MODEL = 'tiny'
+# faster-whisper (int8) is the default backend: "base" takes ~2 s per clip
+# and is more accurate than the old openai-whisper "tiny" (~3 s). Override
+# with WHISPER_MODEL=tiny for lower latency or small for more accuracy.
+if (-not $env:WHISPER_MODEL) { $env:WHISPER_MODEL = 'base' }
+$model = $env:WHISPER_MODEL
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $venv = Join-Path $root '.venv\Scripts\python.exe'
@@ -50,7 +52,7 @@ try {
     }
 
     # WMI-launched processes do not inherit $env, so pass the model explicitly.
-    $inner = '"{0}" "{1}" --model tiny >> "{2}" 2>> "{3}"' -f $venv, $script, $log, $err
+    $inner = '"{0}" "{1}" --model {2} >> "{3}" 2>> "{4}"' -f $venv, $script, $model, $log, $err
     $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
         CommandLine      = 'cmd.exe /c "' + $inner + '"'
         CurrentDirectory = $root
