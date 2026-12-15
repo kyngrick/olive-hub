@@ -116,6 +116,14 @@ app.get('/health', (req, res) => {
              qrAvailable: fs.existsSync(QR_PNG), sent: state.sent });
 });
 
+// A stuck Chromium profile leaves initialize() rejected forever, so the
+// process must exit for a fresh one to start. The caller (the hub) launches
+// the replacement, which then runs at its own privilege level.
+app.post('/restart', (req, res) => {
+  res.json({ ok: true, restarting: true });
+  setTimeout(() => process.exit(0), 200);
+});
+
 app.get('/qr', (req, res) => {
   if (!fs.existsSync(QR_PNG)) return res.status(404).json({ ok: false, error: 'no QR yet' });
   res.sendFile(QR_PNG);
@@ -180,6 +188,9 @@ app.post('/send', async (req, res) => {
 app.listen(PORT, '127.0.0.1', () => {
   console.log(`[bridge] listening on http://127.0.0.1:${PORT}`);
   client.initialize().catch((e) => {
+    // "The browser is already running for <profile>" lands here: the client
+    // will never become ready, so report a real error instead of "starting".
+    state.status = 'error';
     state.lastError = String(e);
     console.error('[bridge] initialize failed', e);
   });

@@ -42,7 +42,7 @@ import io
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional, Sequence
 
 try:
     from zoneinfo import ZoneInfo
@@ -1949,17 +1949,39 @@ class Knowledge:
                 return data["AbstractText"]
         except Exception as exc:
             log.debug("DDG lookup failed: %s", exc)
+        # A whole question is not an article title, so search first: this is
+        # what makes "what is the capital of France" find "Paris" instead of
+        # asking Wikipedia for a page literally called that sentence.
+        title = ""
         try:
-            slug = urllib.parse.quote(query.replace(" ", "_"))
             async with self.http.get(
-                f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
+                "https://en.wikipedia.org/w/api.php",
+                params={"action": "query", "list": "search", "srsearch": query,
+                        "srlimit": 1, "format": "json"},
                 headers=headers, timeout=aiohttp.ClientTimeout(total=4),
             ) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    return data.get("extract")
+                    data = await resp.json(content_type=None)
+                    hits = (((data or {}).get("query") or {}).get("search") or [])
+                    title = str((hits[0] if hits else {}).get("title") or "")
         except Exception as exc:
-            log.debug("Wikipedia lookup failed: %s", exc)
+            log.debug("Wikipedia search failed: %s", exc)
+        for candidate in (title, query.replace(" ", "_")):
+            if not candidate:
+                continue
+            try:
+                slug = urllib.parse.quote(candidate.replace(" ", "_"))
+                async with self.http.get(
+                    f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}",
+                    headers=headers, timeout=aiohttp.ClientTimeout(total=4),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        extract = str((data or {}).get("extract") or "").strip()
+                        if extract:
+                            return extract
+            except Exception as exc:
+                log.debug("Wikipedia lookup failed: %s", exc)
         return None
 
 
@@ -2133,7 +2155,14 @@ def _local_lan_ip() -> str:
 
 def alert_tone_url(kind: str = "alarm") -> str:
     name = "timer-tone.wav" if kind == "timer" else "alert-tone.wav"
-    return f"http://{_local_lan_ip()}:{os.getenv('HUB_PORT', '8765')}/{name}"
+    wav = "olive-timer.wav" if kind == "timer" else "olive-alert.wav"
+    # The speaker keeps its own HTTP cache; a changed file must get a new URL.
+    try:
+        version = int(os.path.getmtime(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), wav)))
+    except OSError:
+        version = 0
+    return f"http://{_local_lan_ip()}:{os.getenv('HUB_PORT', '8765')}/{name}?v={version}"
 
 
 async def _tone_route(request: web.Request) -> web.Response:
@@ -2549,7 +2578,7 @@ class Context:
         self.last_intent = "close"
 
 
-Handler = Callable[[str, "re.Match[str] | None", Context], Awaitable[Reply]]
+Handler = Callable[[str, "re.Match[str] | None", Context], Awaitable[Optional[Reply]]]
 
 
 @dataclass
@@ -2566,9 +2595,39 @@ class Intent:
                 return hit
         return None
 
+    def match_at_start(self, text: str) -> Optional[re.Match]:
+        """Only accept a match that begins at the first character."""
+        for pattern in self.patterns:
+            hit = pattern.match(text)
+            if hit:
+                return hit
+        return None
+
 
 def compile_all(*patterns: str) -> list[re.Pattern]:
     return [re.compile(p, re.IGNORECASE) for p in patterns]
+
+
+# These patterns are broad on purpose (they accept many phrasings) but they
+# also fire inside ordinary sentences: "she's taking off" matched ha.state,
+# "giulia is not a new device" matched rockscan, and "tell me how do i say
+# good morning" matched the good-morning routine. A command in this set must
+# start the utterance, otherwise the turn belongs to the conversation/LLM.
+STRICT_START_INTENTS = frozenset({
+    "facts.remember",
+    "note.add",
+    "ha.state", "network.rockscan", "network.rockscan.status",
+    "network.devices", "iot.scan",
+    "routine.goodmorning", "routine.goodnight", "leaving.mode",
+    "help",
+})
+
+# Wake words and conversational fillers in front of a command.
+_LEADING_FILLER = re.compile(
+    r"^(?:(?:hey|ok|okay|so|and|now|well|please|alexa|olive)\b[,: ]*"
+    r"|(?:can|could|would|will)\s+you\b[,: ]*)+",
+    re.IGNORECASE,
+)
 
 
 def normalise(text: str) -> str:
@@ -3828,7 +3887,11 @@ async def h_ha_scene(text: str, match, ctx: Context) -> Reply:
 async def h_knowledge(text: str, match, ctx: Context) -> Reply:
     answer = await ctx.knowledge.lookup(text)
     if not answer:
-        return Reply("I couldn't find an answer to that.", intent="knowledge")
+        # No encyclopaedia hit is not a dead end: hand the turn to the LLM
+        # instead of saying "I couldn't find an answer" for questions like
+        # "how do I reset the router" that no Wikipedia page covers.
+        log.info("knowledge miss for %r; leaving it to the LLM", text[:80])
+        return None
     short = " ".join(re.split(r"(?<=[.!?])\s+", answer)[:2])
     return Reply(short, intent="knowledge")
 
@@ -4701,15 +4764,33 @@ def wa_display(candidate: dict) -> str:
 
 async def _wa_deliver(ctx: Context, target: str, body: str, display: str) -> Reply:
     state = await whatsapp_bridge.status(ctx.http)
-    if state.get("ok") and state.get("status") != "ready":
-        return Reply("WhatsApp isn't connected yet. Scan the QR code on the computer "
-                     "with WhatsApp, Linked devices.", intent="whatsapp.send")
-    result = await whatsapp_bridge.send(ctx.http, target, body)
+    if not state.get("ok"):
+        detail = str(state.get("error") or "no response from the bridge")[:90]
+        return Reply(f"I couldn't reach the WhatsApp bridge: {detail}",
+                     intent="whatsapp.send")
+    status = str(state.get("status") or "unknown")
+    if status != "ready":
+        if status == "qr":
+            hint = "Scan the QR code on the computer with WhatsApp, Linked devices."
+        elif status in ("error", "starting"):
+            hint = ("The bridge browser is stuck; run fix-whatsapp-bridge.ps1 "
+                    "as administrator on the computer.")
+        else:
+            hint = "Check the WhatsApp bridge on the computer."
+        return Reply(f"WhatsApp isn't connected yet ({status}). {hint}",
+                     intent="whatsapp.send")
+    # The clarify path hands over the spoken name or number unchanged; make a
+    # bare number a WhatsApp chat id here as well.
+    cleaned = str(target or "").strip()
+    if re.fullmatch(r"\+?[\d][\d\s().-]{5,}", cleaned):
+        cleaned = re.sub(r"\D", "", cleaned) + "@c.us"
+    result = await whatsapp_bridge.send(ctx.http, cleaned, body)
     if not result.get("ok"):
         return Reply("I couldn't send that WhatsApp: " + str(result.get("error"))[:100],
                      intent="whatsapp.send")
+    ack = "Sent" if str(result.get("id") or "") else "Queued"
     playback = f' It said: {body}.' if 0 < len(body) <= 120 else ""
-    return Reply(f"WhatsApp message sent to {display}.{playback}", intent="whatsapp.send")
+    return Reply(f"{ack} on WhatsApp to {display}.{playback}", intent="whatsapp.send")
 
 
 def _is_phone_number(value: str) -> bool:
@@ -5028,9 +5109,12 @@ async def _play_yt_tracks(ctx: "Context", tracks: list[dict[str, Any]], *,
         video_id = str(track.get("videoId") or "")
         try:
             path = await asyncio.wait_for(
-                asyncio.to_thread(ytmusic_source.download, video_id), timeout=90)
+                asyncio.to_thread(ytmusic_source.download, video_id), timeout=60)
+        except asyncio.TimeoutError:
+            log.warning("ytmusic download of %s timed out after 60s", video_id)
+            path = ""
         except Exception as exc:
-            log.debug("ytmusic download skipped: %s", exc)
+            log.warning("ytmusic download of %s failed: %s", video_id, exc)
             path = ""
         if not path:
             continue
@@ -5390,20 +5474,15 @@ def correct_music_query(query: str) -> str:
     return ARTIST_ALIASES.get(clean, clean)
 
 
-async def h_music_artist(text: str, match, ctx: Context) -> Reply:
-    query = _artist_query(text)
-    if not query:
-        ctx.pending = {"kind": "music", "prompt": MUSIC_QUESTION,
-                       "expires": time.monotonic() + ctx.settings.pending_ttl}
-        return Reply(MUSIC_QUESTION, intent="music.artist")
+async def play_music_query(ctx: "Context", search_query: str, *,
+                           intent: str = "music.artist",
+                           query: str = "") -> Optional[Reply]:
+    """Play one search query: YT Music, free catalogues, radio, MA, then TV.
 
-    # Generic crowd phrases map to a well-known genre seed.
-    genre_map = {
-        "rappers": "hip hop rap", "rappers music": "hip hop rap",
-        "rap": "hip hop rap", "hip hop": "hip hop rap",
-        "rockers": "rock", "singers": "pop music",
-    }
-    search_query = genre_map.get(query.lower(), correct_music_query(query))
+    Returns None only when nothing playable was found, so callers can decide
+    between a spoken apology and another fallback.
+    """
+    label = query or search_query
 
     # The user's own YouTube Music account is the first choice: real full
     # tracks, personalised results. Only active when local auth files exist.
@@ -5414,7 +5493,7 @@ async def h_music_artist(text: str, match, ctx: Context) -> Reply:
         except Exception as exc:
             log.debug("ytmusic search skipped: %s", exc)
             yt_tracks = []
-        reply = await _play_yt_tracks(ctx, yt_tracks, intent="music.artist")
+        reply = await _play_yt_tracks(ctx, yt_tracks, intent=intent)
         if reply:
             return reply
 
@@ -5423,10 +5502,10 @@ async def h_music_artist(text: str, match, ctx: Context) -> Reply:
     free_tracks = await asyncio.to_thread(_free_music_tracks, search_query, 8)
     if free_tracks and await _echo_play_track(ctx, free_tracks[0]):
         first = free_tracks[0]
-        label = f"{first.get('artist', '')} - {first.get('title', '')}".strip(" -")
+        shown = f"{first.get('artist', '')} - {first.get('title', '')}".strip(" -")
         note = f" ({first['license']})" if first.get("license") else ""
-        return Reply(f"Playing {label} from {first.get('source', 'free music')} "
-                     f"on the speaker{note}.", intent="music.artist")
+        return Reply(f"Playing {shown} from {first.get('source', 'free music')} "
+                     f"on the speaker{note}.", intent=intent)
 
     if not free_tracks and search_query in GENRE_FALLBACK:
         tag = GENRE_FALLBACK[search_query]
@@ -5438,7 +5517,7 @@ async def h_music_artist(text: str, match, ctx: Context) -> Reply:
                                             "source": "radio"}):
                 return Reply(f"I couldn't find that artist on the free catalogues, so I'm "
                              f"playing {tag} radio on the speaker: {station.get('title', '')}.",
-                             intent="music.artist")
+                             intent=intent)
 
     if ctx.music_assistant.enabled:
         reply = await _ma_artist_reply(search_query, ctx)
@@ -5457,28 +5536,47 @@ async def h_music_artist(text: str, match, ctx: Context) -> Reply:
                 note = f" Licence: {lic}." if lic else " Check the source licence before reuse."
                 return Reply(
                     f"Playing {len(free_tracks)} track{'s' if len(free_tracks) != 1 else ''} "
-                    f"for {query} from {', '.join(sources)} on Music Assistant: "
+                    f"for {label} from {', '.join(sources)} on Music Assistant: "
                     f"{'; '.join(names)}.{note}",
-                    intent="music.artist")
+                    intent=intent)
         background(ctx.music_assistant.stop())
 
     # Fallback: find a real YouTube video/mix and play it on the TV.
     try:
         url, resolved = await asyncio.wait_for(
-            resolve_youtube_url(ctx.http, f"{search_query} music mix"), timeout=12)
+            resolve_youtube_url(ctx.http, f"{search_query} music"), timeout=12)
     except Exception as exc:
         log.warning("music youtube fallback failed: %s", exc)
-        return Reply(f"Sorry, I couldn't find playable music for {query} right now. "
-                     f"The music services were slow or unavailable.", intent="music.artist")
+        return None
     awake = await ctx.tv.ensure_awake()
     if awake.ok:
         result = await ctx.tv.adb_view_url(url, package="com.google.android.youtube.tv")
         if result.ok:
-            return Reply(f"Playing {search_query} on the TV from YouTube.",
-                         intent="music.artist")
+            return Reply(f"Playing {search_query} on the TV from YouTube.", intent=intent)
     background(asyncio.to_thread(webbrowser.open, url))
-    return Reply(f"I couldn't queue {search_query} on Music Assistant, so I opened "
-                 f"YouTube on the computer.", intent="music.artist")
+    return Reply(f"I couldn't queue {label} on the speaker, so I opened YouTube "
+                 f"on the computer.", intent=intent)
+
+
+async def h_music_artist(text: str, match, ctx: Context) -> Reply:
+    query = _artist_query(text)
+    if not query:
+        ctx.pending = {"kind": "music", "prompt": MUSIC_QUESTION,
+                       "expires": time.monotonic() + ctx.settings.pending_ttl}
+        return Reply(MUSIC_QUESTION, intent="music.artist")
+
+    # Generic crowd phrases map to a well-known genre seed.
+    genre_map = {
+        "rappers": "hip hop rap", "rappers music": "hip hop rap",
+        "rap": "hip hop rap", "hip hop": "hip hop rap",
+        "rockers": "rock", "singers": "pop music",
+    }
+    search_query = genre_map.get(query.lower(), correct_music_query(query))
+    reply = await play_music_query(ctx, search_query, intent="music.artist", query=query)
+    if reply:
+        return reply
+    return Reply(f"Sorry, I couldn't find playable music for {query} right now. "
+                 f"The music services were slow or unavailable.", intent="music.artist")
 
 
 async def h_music_mood(text: str, match, ctx: Context) -> Reply:
@@ -5656,6 +5754,20 @@ async def h_personal_fact(text: str, match, ctx: Context) -> Reply:
         pieces += list(notes)[:4]
         return Reply("I remember that " + "; ".join(pieces) + ".", intent="facts.list")
 
+    # "what do i like / tell me the things i like" -> tastes are stored as
+    # facts with the key "likes <thing>". Asking used to fall through to a
+    # generic "nothing stored" answer.
+    if re.search(r"\b(?:what|which)\b.*\bi\s+(?:like|love)\b"
+                 r"|\bthings\s+(?:that\s+)?i\s+(?:like|love)\b", low):
+        facts = (memory.snapshot().get("facts") if memory else {}) or {}
+        likes = [str(value) for key, value in facts.items()
+                 if str(key).lower().startswith("likes ")]
+        if likes:
+            unique = list(dict.fromkeys(likes))
+            return Reply("You like " + ", ".join(unique[:10]) + ".", intent="facts.list")
+        return Reply("I don't know yet what you like. Say for example: I like jazz.",
+                     intent="facts.list")
+
     # "remember that ..." -> a note, or a fact when it looks like "my X is Y"
     hit = re.search(r"\b(?:remember|keep in mind|ricorda)\b(?:\s+that)?\s+(.+)$", text, re.IGNORECASE)
     if hit:
@@ -5760,13 +5872,27 @@ async def h_tv_play(text: str, match, ctx: Context) -> Reply:
         return Reply("What should I put on the TV?", intent="tv.play")
     if re.match(r"^[a-z]+://", query):
         result = await ctx.tv.cast_audio(query, title=query)
-    else:
-        station = await ctx.radio.best(query)
-        if station is None:
-            return Reply(f"I couldn't find anything to cast for {query}.", intent="tv.play")
+        return Reply(result.message, intent="tv.play")
+    station = await ctx.radio.best(query)
+    if station is not None:
         result = await ctx.tv.cast_audio(str(station.get("url") or ""),
                                          title=str(station.get("name") or ""))
-    return Reply(result.message, intent="tv.play")
+        return Reply(result.message, intent="tv.play")
+    # Not a station: treat it as a song, artist or video and open YouTube on
+    # the TV. "play bohemian rhapsody on the tv" used to answer "I couldn't
+    # find anything to cast".
+    try:
+        url, _resolved = await asyncio.wait_for(
+            resolve_youtube_url(ctx.http, query), timeout=12)
+    except Exception as exc:
+        log.warning("tv play resolved no video for %r: %s", query, exc)
+        return Reply(f"I couldn't find anything to play for {query}.", intent="tv.play")
+    await ctx.tv.ensure_awake()
+    result = await ctx.tv.adb_view_url(url, package="com.google.android.youtube.tv")
+    if result.ok:
+        return Reply(f"Playing {query} on the TV from YouTube.", intent="tv.play")
+    return Reply(f"I found {query}, but the TV didn't open it: {result.message}",
+                 intent="tv.play")
 
 
 async def h_tv_launch(text: str, match, ctx: Context) -> Reply:
@@ -6877,7 +7003,11 @@ INTENTS: list[Intent] = [
         compile_all(
             r"\bwhat do you (?:remember|know)(?: about me)?\b",
             r"\bwhat have you (?:remembered|stored)\b",
+            r"\bwhat do i (?:like|love)\b",
+            r"\btell me\b.*\b(?:what|things)\b.*\bi\s+(?:like|love)\b",
+            r"\bwhat are the things\b.*\bi\s+(?:like|love)\b",
             r"\bcosa (?:ricordi|sai) (?:di me)?\b",
+            r"\bcosa mi piace\b",
         ),
         h_personal_fact,
     ),
@@ -7098,6 +7228,41 @@ def intents_config() -> dict:
 reload_custom_intents()
 
 
+def match_command_intents(clean: str,
+                          intents: "Sequence[Intent]") -> tuple[Optional[Intent], Optional[re.Match]]:
+    """First intent that matches this utterance, or (None, None).
+
+    Intents listed in STRICT_START_INTENTS use patterns that are broad on
+    purpose ("my ... is", "good morning", "is ... on") and also occur inside
+    ordinary sentences, so there they must start the utterance. Leading wake
+    words and fillers ("hey", "please", "can you") are ignored for that test.
+    """
+    strict_clean = _LEADING_FILLER.sub("", clean).strip()
+    for intent in intents:
+        if intent.name in STRICT_START_INTENTS:
+            hit = intent.match_at_start(strict_clean)
+        else:
+            hit = intent.match(clean)
+        if hit:
+            return intent, hit
+    return None, None
+
+
+def play_tail(clean: str) -> Optional[str]:
+    """The object of a "play ..." command, or None when it is a sentence.
+
+    "play giulia. let's see if you see it" is conversational, but the
+    station/tag/online fallbacks used to treat it as a request.
+    """
+    verb = PLAY_VERB.match(clean)
+    if not verb:
+        return None
+    tail = verb.group(1).strip()
+    if not tail or len(tail.split()) > 6 or re.search(r"[.;!?]", tail):
+        return None
+    return tail
+
+
 def friendly_error(exc: Exception) -> str:
     message = str(exc)
     if "LibreEcho login failed" in message:
@@ -7173,6 +7338,10 @@ class Router:
         except Exception as exc:
             log.exception("intent %s failed", name)
             return Reply(friendly_error(exc), intent=name)
+        if reply is None:
+            # A handler may decline the turn ("no encyclopaedia hit"); the
+            # caller then falls through to the LLM.
+            return None
         reply.intent = reply.intent or name
         return reply
 
@@ -7365,18 +7534,16 @@ class Router:
                 return reply
             # Not an answer to the question: keep waiting until the TTL.
 
-        for intent in (*CUSTOM_INTENTS, *INTENTS):
-            if intent.name in DISABLED_INTENTS:
-                continue
-            hit = intent.match(clean)
-            if hit:
-                log.info("intent=%s text=%r", intent.name, clean[:80])
-                return await self._run(intent.name, intent.handler, text, hit)
+        active = [item for item in (*CUSTOM_INTENTS, *INTENTS)
+                  if item.name not in DISABLED_INTENTS]
+        intent, hit = match_command_intents(clean, active)
+        if intent is not None and hit is not None:
+            log.info("intent=%s text=%r", intent.name, clean[:80])
+            return await self._run(intent.name, intent.handler, text, hit)
 
         # "play Groove Salad" â€” a station name or a genre without the word radio/station.
-        verb = PLAY_VERB.match(clean)
-        if verb:
-            tail = verb.group(1).strip()
+        tail = play_tail(clean)
+        if tail:
             try:
                 stations = await self.ctx.radio.all()
             except Exception as exc:
@@ -7389,6 +7556,20 @@ class Router:
             if words and any(score_station(s, words) >= 2 for s in stations):
                 log.info("intent=radio (by tag) text=%r", clean[:80])
                 return await self._run("radio", h_radio, clean, None)
+            # A song or artist name ("play bohemian rhapsody"): search the
+            # user's YouTube Music, then the free catalogues, then Music
+            # Assistant, then YouTube on the TV. Station-shaped tails keep
+            # using the radio directory below.
+            song_like = (words and len(words) <= 6
+                         and not (set(words) & NON_MUSIC_WORDS)
+                         and not re.search(r"\b(?:radio|station|stazione|fm|am)\b",
+                                           tail, re.IGNORECASE))
+            if song_like and (ytmusic_source is not None and ytmusic_source.available()):
+                log.info("intent=music.track text=%r", clean[:80])
+                reply = await play_music_query(
+                    self.ctx, correct_music_query(tail), intent="music.track", query=tail)
+                if reply:
+                    return reply
             # Unknown genre: try the online directory, but never for "play a game".
             if (words and len(words) <= 4 and not (set(words) & NON_MUSIC_WORDS)
                     and self.ctx.settings.radio_search):
@@ -7702,13 +7883,23 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
         models = [settings.llm_model]
         if settings.llm_model_fallback and settings.llm_model_fallback != settings.llm_model:
             models.append(settings.llm_model_fallback)
-        for name in models:
+        # One spoken turn must not hang for two full llm_timeout windows: the
+        # speaker gives up waiting and the user hears silence. The first model
+        # gets a short attempt, the fallback gets the rest of the budget.
+        budget = min(max(6.0, float(settings.llm_timeout)), 24.0)
+        deadline = started + budget
+        for index, name in enumerate(models):
+            remaining = deadline - time.monotonic()
+            if remaining < 2.0:
+                log.warning("LLM budget exhausted before trying %s", name)
+                break
+            attempt = remaining if index == len(models) - 1 else min(remaining, 12.0)
             payload = {"model": name, "messages": messages, "stream": False,
                        "max_tokens": settings.llm_max_tokens}
             try:
                 async with ctx.http.post(
                     settings.llm_url, json=payload, headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=settings.llm_timeout),
+                    timeout=aiohttp.ClientTimeout(total=attempt),
                 ) as resp:
                     if resp.status != 200:
                         body = (await resp.text())[:200]
@@ -8351,6 +8542,34 @@ async def run(settings: Optional[Settings] = None) -> None:
     router = Router(ctx)
     ctx.conversation = Conversation(ttl=settings.conversation_ttl,
                                     max_turns=settings.conversation_turns)
+
+    async def whatsapp_watchdog() -> None:
+        """Recover a wedged WhatsApp bridge (stale Chromium profile)."""
+        misses = 0
+        while True:
+            await asyncio.sleep(45)
+            try:
+                state = await whatsapp_bridge.status(http)
+            except Exception:
+                state = {"ok": False}
+            if state.get("ok") and str(state.get("status")) == "ready":
+                misses = 0
+                continue
+            if str(state.get("status") or "") in ("qr", "auth_failure"):
+                misses = 0  # the user must scan; a restart would not help
+                continue
+            misses += 1
+            if misses < 3:
+                continue
+            log.warning("WhatsApp bridge stuck (%s); restarting it",
+                        state.get("status") or state.get("error"))
+            try:
+                await whatsapp_bridge.restart(http)
+            except Exception as exc:
+                log.warning("WhatsApp bridge restart failed: %s", exc)
+            misses = 0
+
+    asyncio.create_task(whatsapp_watchdog())
 
     async def run_scheduled_action(item: "ScheduleItem") -> None:
         if not item.action:
