@@ -206,3 +206,115 @@ cd "C:\Users\Geggais and Rick\Documents\Codex\olive_assist_v2"
   `CAMERA_EMAIL`, `CAMERA_PASSWORD`, `CAMERA_COUNTRY=IT`, `CAMERA_PHONE=39`
   in `.env`. Logging in from the PC can invalidate the phone app session.
 * **Wake word**: blocked on a working 0.14.6 install (see section 4).
+
+## 8. 2026-12-16 — live-log faults fixed
+
+Everything below came from `olive_hub.err` or a live `/command` probe, not from
+a synthetic scenario.
+
+### 8.1 A bare "no" closed the conversation instead of cancelling
+
+`CLOSE_COMMAND` (which reads "no" as "end the thread") was checked before the
+pending `whatsapp.confirm` question. Live: the confirmation for "ciao" was
+answered "no" and Olive replied "Okay." while the message stayed pending.
+
+Fix: `Router.resolve_confirmation()` runs first in both `Router.route()` and
+`answer()`. It only fires for `CONFIRM_FIRST_KINDS` (`whatsapp.confirm`,
+`whatsapp`) and only when the utterance is a bare `BARE_YES`/`BARE_NO`
+(`yes`, `no`, `nope`, `no thanks`, `si`, ...). Closing the thread now also
+clears `ctx.pending`.
+
+Live after restart:
+
+```
+> send a whatsapp to 393331234567 saying ciao
+  "Send "ciao" to three nine, ... on WhatsApp?"
+> no
+  "Okay, I won't send it."
+> yes   (second attempt)
+  "WhatsApp isn't connected yet (starting). The bridge browser is stuck;
+   run fix-whatsapp-bridge.ps1 as administrator on the computer."
+```
+
+### 8.2 API commands were dropped while Olive was speaking
+
+`/command` returned **404** for "who won the 2022 football world cup" because
+the echo guard saw the previous answer still playing and discarded the turn.
+That guard exists to stop the mic hearing Olive's own voice; text posted by a
+script never comes from the mic.
+
+Fix: `answer(text, source="voice")`; `/command` passes `source="api"` and skips
+the noise/echo/announcing checks. The same question now answers "Argentina won
+the 2022 FIFA World Cup."
+
+### 8.3 "remember that my favourite colour is blue" was not answerable
+
+`note.add` matched `^remember ...` first and stored a note; `facts.recall`
+only searched facts, so "what is my favourite colour" said "nothing stored".
+
+Fixes:
+
+* `note.add` no longer claims "remember ..."; `facts.remember` accepts
+  `^\s*(?:remember|keep in mind|ricorda)\b` and stores a fact when the body
+  looks like "my X is Y", otherwise a note.
+* `PermanentMemory.recall()` also searches notes (all query words present).
+* `PermanentMemory._key()` folds en-GB/en-US spellings (`colour`/`color`,
+  `favourite`/`favorite`, ...).
+
+Live: "I'll remember that your favourite colour is blue." → "You told me:
+blue." (still correct after a hub restart).
+
+### 8.4 ASR noise was stored as permanent "facts"
+
+`olive_memory.json` held entries that were then injected into every LLM prompt:
+
+```
+punch = nice!
+likes that sense message to julia = that sense message to julia
+likes you = you
+likes her = her
+likes her in italian? = her in italian?
+notes: "you are given or should be nearly halfway to effortless. So ..."
+       "all of those monetisation strategies ... We am in Troy"
+```
+
+Fixes:
+
+* `memory._fact_ok()` refuses facts with more than 5 key words, generic
+  pronoun values, questions, ASR noise phrases, repeated words or a
+  non-text-heavy value. `remember()` returns `False` and Olive says
+  "I didn't catch that clearly, so I didn't save it."
+* `memory._note_ok()` refuses second-person assistant echoes ("you are ..."),
+  notes longer than 16 words, noise phrases and half-captured repeats
+  ("Giulia's birthday. Giulia's birthday is").
+* `PermanentMemory._load()` filters bad facts/notes already on disk.
+* The LLM prompt now injects at most 6 notes and 3 topics (was 8 and 6).
+* New `tools/clean_memory.py` — dry run by default, `--apply` rewrites with a
+  timestamped backup in `data/backups/`; `--drop <keys>` for curated removals.
+  Used once: 5 facts, 3 notes and 1 topic removed
+  (`data/backups/olive_memory-2026-12-16-095157.json`).
+
+Live: "what do you remember about me" now lists birthday, name, user name,
+timezone, favourite music, collaborator, speaker, favourite colour and "that I
+love Giulia"; "what do I like" answers with the stored favourite music/colour.
+
+### 8.5 Timer chime verified end to end
+
+Two timers (10 s and 45 s) fired during this session; the device fetched
+`GET /timer-tone.wav?v=1797360219` repeatedly (real playback, not a cache miss)
+and the hub logged `delivery ... kind=timer ok=True` for both. Whether the new
+mallet chime *sounds* better still needs Ricky's ears.
+
+### 8.6 Tests
+
+`tests/test_reliability_2026_12_16.py` is now 30 regressions (was 13);
+suite total **114 passed** (same six legacy `src/olive` files ignored).
+
+### 8.7 Still open (unchanged)
+
+* WhatsApp live send: bridge profile still locked by the elevated PID 24332;
+  run `fix-whatsapp-bridge.ps1` elevated, confirm `/health` = `ready`, then
+  authorise one test message.
+* Camera live video: needs the four `CAMERA_*` values and the
+  `cloudplus_live` module.
+* Wake word: still blocked by LibreEcho OS 0.14.5 (section 4).

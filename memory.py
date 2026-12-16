@@ -17,11 +17,14 @@ loading. No embeddings, no network: fast enough for a voice turn.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
 import time
 from typing import Any, Iterable, Optional
+
+log = logging.getLogger("olive-hub")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PATH = os.environ.get("OLIVE_MEMORY_FILE") or os.path.join(BASE_DIR, "olive_memory.json")
@@ -56,6 +59,65 @@ def _topic_ok(text: str) -> bool:
     if re.search(r"(.{3,18}?)\s+\1\b", low):
         return False
     if sum(ch.isalpha() for ch in text) / max(1, len(text)) < 0.55:
+        return False
+    return True
+
+
+_GENERIC_VALUES = {
+    "you", "it", "that", "this", "me", "him", "her", "them", "us", "yes", "no",
+    "a lot", "fine", "okay", "ok",
+}
+
+
+def _fact_ok(key: str, value: str) -> bool:
+    """Reject ASR noise before it becomes a "fact" replayed in every answer.
+
+    The store had accumulated entries such as "your punch is nice!" and
+    "your likes that sense message to julia is ...", recorded from misheard
+    sentences and then injected into every LLM prompt.
+    """
+    key, value = _clean(key, 60), _clean(value, 200)
+    if not key or not value:
+        return False
+    if len(key.split()) > 5 or len(value.split()) > 14:
+        return False
+    if len(value) > 120:
+        return False
+    low = value.lower().strip(" .!?")
+    if low in _GENERIC_VALUES or len(low) < 2:
+        return False
+    if "?" in key or "?" in value:
+        return False   # a question is not a fact
+    if any(phrase in low for phrase in _NOISE_PHRASES):
+        return False
+    if sum(ch.isalnum() or ch.isspace() or ch in "'-.:,+()/&"
+           for ch in value) / max(1, len(value)) < 0.6:
+        return False
+    if re.search(r"(.{3,18}?)\s+\1\b", low):
+        return False
+    return True
+
+
+def _note_ok(text: str) -> bool:
+    """Notes are injected into every prompt, so they must not be ASR noise."""
+    text = _clean(text, 300)
+    if len(text) < 2 or len(text.split()) > 16:
+        return False
+    low = text.lower()
+    if any(phrase in low for phrase in _NOISE_PHRASES):
+        return False
+    # A note is something the user asked to keep, in their own voice. Lines
+    # starting "you are ..." are the assistant's own speech coming back
+    # through the microphone (one such echo sat in the store for days).
+    if re.match(r"^(?:you|your|you're|the assistant|olive)\b", low):
+        return False
+    if sum(ch.isalpha() or ch.isspace() or ch in "'-.,!?" for ch in text) / max(1, len(text)) < 0.55:
+        return False
+    if re.search(r"(.{3,18}?)\s+\1\b", low):
+        return False
+    # Half-captured notes repeat their own first clause ("Giulia's birthday.
+    # Giulia's birthday is").
+    if re.match(r"^(.{3,60}?)[.!?]\s*\1", text, re.IGNORECASE):
         return False
     return True
 
@@ -98,10 +160,16 @@ class PermanentMemory:
                         if isinstance(entry, dict) else 0.0,
                     }
         self.notes = [n for n in (data.get("notes") or [])
-                      if isinstance(n, dict) and n.get("text")][-MAX_NOTES:]
+                      if isinstance(n, dict) and _note_ok(n.get("text", ""))][-MAX_NOTES:]
         self.topics = [t for t in (data.get("topics") or [])
                        if isinstance(t, dict) and _topic_ok(t.get("text", ""))][-MAX_TOPICS:]
         self.updated_at = float(data.get("updated_at") or 0.0)
+        noisy = [k for k, entry in self.facts.items()
+                 if not _fact_ok(k, str(entry.get("value") or ""))]
+        for key in noisy:
+            self.facts.pop(key, None)
+        if noisy:
+            log.info("memory: ignored %d noisy stored fact(s)", len(noisy))
 
     def _save(self) -> None:
         if not self.enabled:
@@ -156,20 +224,36 @@ class PermanentMemory:
             self._save()
 
     # --------------------------------------------------------------- facts
-    @staticmethod
-    def _key(key: str) -> str:
-        return re.sub(r"\s+", " ", str(key or "").strip().lower())[:60]
+    # British and American spellings must search the same key: a note saved as
+    # "favourite colour" has to answer "what is my favorite color".
+    _SPELLING = (
+        ("colour", "color"), ("favourite", "favorite"),
+        ("theatre", "theater"), ("flavour", "flavor"),
+        ("organise", "organize"),
+    )
 
-    def remember(self, key: str, value: str) -> None:
+    @classmethod
+    def _key(cls, key: str) -> str:
+        text = re.sub(r"\s+", " ", str(key or "").strip().lower())[:60]
+        for british, american in cls._SPELLING:
+            text = text.replace(british, american)
+        return text
+
+    def remember(self, key: str, value: str) -> bool:
+        """Store a fact; False when the text is too noisy to be a fact."""
         key, value = self._key(key), _clean(value)
         if not key or not value:
-            return
+            return False
+        if not _fact_ok(key, value):
+            log.info("memory: refused a noisy fact %r", f"{key}={value}"[:80])
+            return False
         self.facts[key] = {"value": value, "saved_at": time.time()}
         if len(self.facts) > MAX_FACTS:
             oldest = sorted(self.facts.items(), key=lambda kv: kv[1].get("saved_at") or 0)
             for stale, _ in oldest[: len(self.facts) - MAX_FACTS]:
                 self.facts.pop(stale, None)
         self._save()
+        return True
 
     def recall(self, query: str) -> Optional[str]:
         q = self._key(query)
@@ -180,6 +264,15 @@ class PermanentMemory:
         for key, entry in self.facts.items():
             if q in key or key in q:
                 return str(entry.get("value") or "")
+        # Notes can hold the answer too. "remember that my favourite colour is
+        # blue" used to land in the note list, so "what is my favourite
+        # colour" answered "nothing stored" even though the note was there.
+        words = [w for w in re.findall(r"[a-z0-9]+", q) if len(w) > 2]
+        if words:
+            for note in reversed(self.notes):
+                text = self._key(note.get("text") or "")
+                if all(word in text for word in words):
+                    return _clean(note.get("text"))
         return None
 
     def forget(self, query: str) -> int:
@@ -198,6 +291,9 @@ class PermanentMemory:
     def add_note(self, text: str) -> str:
         text = _clean(text)
         if not text:
+            return ""
+        if not _note_ok(text):
+            log.info("memory: refused a noisy note %r", text[:80])
             return ""
         self.notes.append({"text": text, "at": time.time()})
         self.notes = self.notes[-MAX_NOTES:]
@@ -230,8 +326,8 @@ class PermanentMemory:
         return added
 
     # ------------------------------------------------------------- prompt
-    def context(self, fact_limit: int = 18, note_limit: int = 8,
-                topic_limit: int = 6, max_chars: int = 1200) -> str:
+    def context(self, fact_limit: int = 18, note_limit: int = 6,
+                topic_limit: int = 3, max_chars: int = 1200) -> str:
         """Compact block injected into the LLM system prompt (empty if new)."""
         parts: list[str] = []
         facts = sorted(self.facts.items(), key=lambda kv: kv[1].get("saved_at") or 0)[-fact_limit:]

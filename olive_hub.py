@@ -81,6 +81,7 @@ except Exception:  # keep the hub usable if the file is missing
 from messenger import send_telegram
 from music_catalog import MusicCatalog
 from memory import PermanentMemory
+from memory import _note_ok as memory_note_ok
 from news import search_news
 from personal_facts import PersonalFacts
 from tv import TvControl
@@ -2718,6 +2719,23 @@ CLOSE_COMMAND = re.compile(
     re.IGNORECASE,
 )
 
+# Questions that a bare yes/no must answer before CLOSE_COMMAND treats "no"
+# as "end the conversation". On 2026-12-16 "Send \"ciao\" to three nine ...
+# on WhatsApp?" was answered "no" and the turn closed instead: the message
+# stayed pending, so a later "yes" could still have sent it.
+CONFIRM_FIRST_KINDS = ("whatsapp.confirm", "whatsapp")
+
+BARE_YES = re.compile(
+    r"^(?:yes|yeah|yep|yup|sure|ok|okay|go ahead|do it|send it|please do|"
+    r"send|si|sÃ¬|certo|vai|fallo)(?:[, ]+please)?[\s.!?]*$",
+    re.IGNORECASE,
+)
+BARE_NO = re.compile(
+    r"^(?:no|nope|nah|don'?t|do not|not now|no thanks|no thank you|"
+    r"non ora|no grazie)(?:[, ]+(?:thanks|thank you|please))?[\s.!?]*$",
+    re.IGNORECASE,
+)
+
 # Bare "stop" (including "Alexa stop" after the wake word) must first silence
 # an alarm, an announcement or music. Only silence ends the conversation.
 STOP_COMMAND = re.compile(
@@ -3463,8 +3481,8 @@ async def home_toggle(ctx: Context, target: str, on: bool) -> Reply:
                     intent="tuya.toggle",
                 )
             return Reply(
-                f"I couldn't find {target or 'that device'}. Add its local key "
-                "to iot_keys.json to control it offline.",
+                f"I couldn't find {target or 'that device'}."
+                + known_devices_hint(ctx),
                 intent="tuya.toggle",
             )
         name = device.get("name") or "the device"
@@ -3856,8 +3874,8 @@ async def h_ha_state(text: str, match, ctx: Context) -> Reply:
                     intent="tuya.state",
                 )
             return Reply(
-                f"I couldn't find {target or 'that device'}. Add its local key "
-                "to iot_keys.json to control it offline.",
+                f"I couldn't find {target or 'that device'}."
+                + known_devices_hint(ctx),
                 intent="tuya.state",
             )
         on = await ctx.tuya.is_on(device)
@@ -4797,6 +4815,73 @@ def _is_phone_number(value: str) -> bool:
     return bool(re.fullmatch(r"\+?[\d][\d\s().-]{5,}", str(value or "")))
 
 
+def _wa_summary(body: str) -> str:
+    """The message quoted back in the confirmation question."""
+    short = re.sub(r"\s+", " ", str(body or "")).strip()
+    if len(short) > 120:
+        short = short[:117].rsplit(" ", 1)[0] + "..."
+    return short
+
+
+def _wa_confirm(ctx: Context, target: str, body: str, display: str) -> Reply:
+    """Ask once before sending: voice transcripts misheard as message bodies.
+
+    On 2026-12-15 an unrelated sentence ("How are you feeling, baby?") was
+    one step away from being sent to Giulia, and the LLM then claimed it had
+    been sent. Nothing leaves the house until this question is answered yes.
+    """
+    ctx.pending = {
+        "kind": "whatsapp.confirm",
+        "target": target,
+        "body": body,
+        "display": display,
+        "expires": time.monotonic() + ctx.settings.pending_ttl,
+    }
+    return Reply(f'Send "{_wa_summary(body)}" to {display} on WhatsApp?',
+                 intent="whatsapp.send")
+
+
+async def wa_resolve_and_confirm(ctx: Context, contact: str, body: str) -> Reply:
+    """Turn a spoken name or number into a chat id, then ask to confirm."""
+    if _is_phone_number(contact):
+        digits = re.sub(r"\D", "", contact)
+        return _wa_confirm(ctx, digits + "@c.us", body, speak_phone(contact))
+
+    result = await whatsapp_bridge.contacts(ctx.http, contact)
+    if not result.get("ok"):
+        detail = str(result.get("error") or "no response from the bridge")[:90]
+        return Reply(f"I couldn't reach the WhatsApp bridge to look up {contact}: "
+                     f"{detail}", intent="whatsapp.send")
+    matches = [c for c in (result.get("contacts") or []) if not c.get("isGroup")]
+    # WhatsApp often returns the same chat twice (saved contact + phone entry).
+    seen_ids: set[str] = set()
+    unique: list[dict] = []
+    for c in matches:
+        key = str(c.get("id") or c.get("number") or c.get("name") or "")
+        if key and key not in seen_ids:
+            seen_ids.add(key)
+            unique.append(c)
+    matches = unique
+    needle = contact.lower()
+    exact = [c for c in matches if str(c.get("name") or "").lower() == needle]
+    candidates = exact or matches
+    if not candidates:
+        return Reply(f"I couldn't find {contact} in WhatsApp. Try their full name "
+                     "or give me their number.", intent="whatsapp.send")
+    if len(candidates) == 1:
+        chosen = candidates[0]
+        return _wa_confirm(ctx, str(chosen.get("id") or chosen.get("number") or contact),
+                           body, wa_display(chosen))
+
+    names = ", ".join(wa_display(c) for c in candidates[:4])
+    ctx.pending = {
+        "kind": "whatsapp", "body": body, "candidates": candidates[:5],
+        "asked": f"I found {len(candidates)} contacts for {contact}: {names}. Which one?",
+        "expires": time.monotonic() + ctx.settings.pending_ttl,
+    }
+    return Reply(ctx.pending["asked"], intent="whatsapp.send")
+
+
 async def h_whatsapp_send(text: str, match, ctx: Context) -> Reply:
     groups = match.groupdict() if match else {}
     contact = str(groups.get("contact") or "").strip(" ,.")
@@ -4817,40 +4902,7 @@ async def h_whatsapp_send(text: str, match, ctx: Context) -> Reply:
         ctx.pending = {"kind": "whatsapp.body", "contact": contact,
                        "expires": time.monotonic() + ctx.settings.pending_ttl}
         return Reply("What should the message say?", intent="whatsapp.send")
-
-    if _is_phone_number(contact):
-        digits = re.sub(r"\D", "", contact)
-        return await _wa_deliver(ctx, digits + "@c.us", body, speak_phone(contact))
-
-    result = await whatsapp_bridge.contacts(ctx.http, contact)
-    matches = [c for c in (result.get("contacts") or []) if not c.get("isGroup")]
-    # WhatsApp often returns the same chat twice (saved contact + phone entry).
-    seen_ids: set[str] = set()
-    unique: list[dict] = []
-    for c in matches:
-        key = str(c.get("id") or c.get("number") or c.get("name") or "")
-        if key and key not in seen_ids:
-            seen_ids.add(key)
-            unique.append(c)
-    matches = unique
-    needle = contact.lower()
-    exact = [c for c in matches if str(c.get("name") or "").lower() == needle]
-    candidates = exact or matches
-    if not candidates:
-        return Reply(f"I couldn't find {contact} in WhatsApp. Try their full name "
-                     "or give me their number.", intent="whatsapp.send")
-    if len(candidates) == 1:
-        chosen = candidates[0]
-        return await _wa_deliver(ctx, chosen.get("id") or chosen.get("number") or contact,
-                                 body, wa_display(chosen))
-
-    names = ", ".join(wa_display(c) for c in candidates[:4])
-    ctx.pending = {
-        "kind": "whatsapp", "body": body, "candidates": candidates[:5],
-        "asked": f"I found {len(candidates)} contacts for {contact}: {names}. Which one?",
-        "expires": time.monotonic() + ctx.settings.pending_ttl,
-    }
-    return Reply(ctx.pending["asked"], intent="whatsapp.send")
+    return await wa_resolve_and_confirm(ctx, contact, body)
 
 
 async def h_whatsapp_status(text: str, match, ctx: Context) -> Reply:
@@ -5093,18 +5145,10 @@ def start_yt_autoplay(tracks: list[dict[str, Any]]) -> None:
     asyncio.create_task(_yt_autoplay_worker(int(_YT_QUEUE["epoch"])))
 
 
-async def _play_yt_tracks(ctx: "Context", tracks: list[dict[str, Any]], *,
-                          shuffle: bool = False, announce: str = "",
-                          intent: str = "music.mood",
+async def _yt_play_worker(ctx: "Context", rows: list[dict[str, Any]], *,
                           autoplay: bool = True) -> Optional[Reply]:
-    """Download and play the first playable track; optionally keep a queue."""
+    """Download and start the first playable track (no announcement text)."""
     global _YT_LAST_VIDEO
-    stop_yt_autoplay()
-    rows = [dict(t) for t in tracks if t.get("videoId")]
-    if not rows:
-        return None
-    if shuffle:
-        random.shuffle(rows)
     for track in rows[:2]:
         video_id = str(track.get("videoId") or "")
         try:
@@ -5126,10 +5170,67 @@ async def _play_yt_tracks(ctx: "Context", tracks: list[dict[str, Any]], *,
             _YT_LAST_VIDEO = video_id
             if autoplay:
                 start_yt_autoplay(rows)
-            prefix = f"{announce}. " if announce else ""
-            return Reply(f"{prefix}Playing {label} from your YouTube Music account "
-                         f"on the speaker.", intent=intent)
+            return Reply(f"Playing {label} from your YouTube Music account "
+                         f"on the speaker.")
     return None
+
+
+# The speaker stops listening for a reply after a few seconds. A YouTube Music
+# download used to run to completion first (22:32:47 -> 22:33:07 on
+# 2026-12-15), so the user heard silence and the track started late. Anything
+# that takes longer than this is acknowledged now and finished in the
+# background.
+YT_FAST_ACK = 6.5
+
+
+def _yt_late_failure(ctx: "Context"):
+    """Speak up if a backgrounded download never manages to play anything."""
+    def done(task: asyncio.Task) -> None:
+        try:
+            reply = task.result()
+        except Exception as exc:  # noqa: BLE001 - the task is fire-and-forget
+            log.warning("background yt playback failed: %s", exc)
+            reply = None
+        if reply is None:
+            log.warning("background yt playback started nothing")
+            background(ctx.speech.say("Sorry, I couldn't start that track."))
+    return done
+
+
+async def _play_yt_tracks(ctx: "Context", tracks: list[dict[str, Any]], *,
+                          shuffle: bool = False, announce: str = "",
+                          intent: str = "music.mood",
+                          autoplay: bool = True) -> Optional[Reply]:
+    """Download and play the first playable track; optionally keep a queue."""
+    stop_yt_autoplay()
+    rows = [dict(t) for t in tracks if t.get("videoId")]
+    if not rows:
+        return None
+    if shuffle:
+        random.shuffle(rows)
+    prefix = f"{announce}. " if announce else ""
+    first = rows[0]
+    label = f"{first.get('artist', '')} - {first.get('title', '')}".strip(" -")
+    task = asyncio.ensure_future(_yt_play_worker(ctx, rows, autoplay=autoplay))
+    done, _pending = await asyncio.wait({task}, timeout=YT_FAST_ACK)
+    if done:
+        try:
+            reply = task.result()
+        except Exception as exc:  # noqa: BLE001 - fall back to other sources
+            log.warning("yt playback failed: %s", exc)
+            return None
+        if reply is not None:
+            reply.text = prefix + reply.text
+            reply.intent = intent
+        return reply
+    if not label:
+        label = "that track"
+    log.info("yt playback still running after %.1fs; acknowledging %r",
+             YT_FAST_ACK, label)
+    task.add_done_callback(_yt_late_failure(ctx))
+    background(task)
+    return Reply(f"{prefix}Playing {label} from your YouTube Music account "
+                 f"on the speaker.", intent=intent)
 
 
 async def apply_device_action(ctx: "Context", action: str,
@@ -5740,6 +5841,11 @@ async def h_music_taste(text: str, match, ctx: Context) -> Reply:
                           intent="music.taste")
 
 
+def _render_fact(key: str) -> str:
+    """Read a stored key back without the doubled "your my name"."""
+    return re.sub(r"^my\s+", "", str(key or "").replace("_", " "))
+
+
 async def h_personal_fact(text: str, match, ctx: Context) -> Reply:
     memory = ctx.memory
     low = normalise(text)
@@ -5748,9 +5854,16 @@ async def h_personal_fact(text: str, match, ctx: Context) -> Reply:
     if re.search(r"\b(?:what do you (?:remember|know)(?: about me)?|cosa (?:ricordi|sai) (?:di me)?)\b", low):
         facts = memory.snapshot().get("facts") if memory else {}
         notes = memory.snapshot().get("notes") if memory else []
+        notes = [n for n in notes if memory_note_ok(n)]
+        # A note that only repeats a stored fact ("that my favourite colour
+        # is blue") makes the spoken summary twice as long for no reason.
+        values = [str(v).lower() for v in facts.values() if v]
+        notes = [n for n in notes
+                 if not any(v in str(n).lower() for v in values)]
         if not facts and not notes:
             return Reply("I don't have anything stored about you yet.", intent="facts.list")
-        pieces = [f"your {key.replace('_', ' ')} is {value}" for key, value in list(facts.items())[:8]]
+        pieces = [f"your {_render_fact(key)} is {value}"
+                  for key, value in list(facts.items())[:8]]
         pieces += list(notes)[:4]
         return Reply("I remember that " + "; ".join(pieces) + ".", intent="facts.list")
 
@@ -5765,6 +5878,12 @@ async def h_personal_fact(text: str, match, ctx: Context) -> Reply:
         if likes:
             unique = list(dict.fromkeys(likes))
             return Reply("You like " + ", ".join(unique[:10]) + ".", intent="facts.list")
+        tastes = [f"your {_render_fact(key)} is {value}"
+                  for key, value in facts.items()
+                  if re.match(r"^(?:my\s+)?favou?rite\b", str(key).lower())]
+        if tastes:
+            return Reply("I know that " + "; ".join(tastes[:5]) + ".",
+                         intent="facts.list")
         return Reply("I don't know yet what you like. Say for example: I like jazz.",
                      intent="facts.list")
 
@@ -5775,18 +5894,27 @@ async def h_personal_fact(text: str, match, ctx: Context) -> Reply:
         inner = re.search(r"\bmy\s+(\w+(?:\s+\w+)?)\s+(?:is|are)\s+(.+)", body, re.IGNORECASE)
         if inner and memory:
             key, value = inner.group(1).strip(), inner.group(2).strip(" .")
-            memory.remember(key, value)
-            return Reply(f"I'll remember that your {key.lower()} is {value}.",
+            if memory.remember(key, value):
+                return Reply(f"I'll remember that your {key.lower()} is {value}.",
+                             intent="facts.remember")
+            return Reply("I didn't catch that clearly, so I didn't save it.",
                          intent="facts.remember")
         if memory and body:
-            return Reply(memory.add_note(body), intent="facts.remember")
+            stored = memory.add_note(body)
+            if stored:
+                return Reply(stored, intent="facts.remember")
+            return Reply("I didn't catch that clearly, so I didn't save it.",
+                         intent="facts.remember")
 
     # "my birthday is october 29"
     inner = re.search(r"\bmy\s+(\w+(?:\s+\w+)?)\s+(?:is|are)\s+(.+)", text, re.IGNORECASE)
     if inner and memory:
         key, value = inner.group(1).strip(), inner.group(2).strip(" .")
-        memory.remember(key, value)
-        return Reply(f"I'll remember that your {key.lower()} is {value}.", intent="facts.remember")
+        if memory.remember(key, value):
+            return Reply(f"I'll remember that your {key.lower()} is {value}.",
+                         intent="facts.remember")
+        return Reply("I didn't catch that clearly, so I didn't save it.",
+                     intent="facts.remember")
 
     # "I like jazz" â€” keep it short. Long ASR-garbled clauses used to be stored
     # as both a fact and a note and then injected into every LLM prompt.
@@ -5794,9 +5922,9 @@ async def h_personal_fact(text: str, match, ctx: Context) -> Reply:
     if inner and memory:
         thing = re.split(r"[,;:]|\b(?:but|because|and then)\b", inner.group(1), 1)[0].strip(" .")
         words = thing.split()
-        if not words or len(words) > 6 or len(thing) < 3:
+        if (not words or len(words) > 6 or len(thing) < 3
+                or not memory.remember(f"likes {thing.lower()}", thing.lower())):
             return Reply("I didn't catch what you like.", intent="facts.remember")
-        memory.remember(f"likes {thing.lower()}", thing.lower())
         return Reply(f"I'll remember that you like {thing}.", intent="facts.remember")
 
     # Recall: ask permanent memory first, then the legacy fact file.
@@ -6828,7 +6956,7 @@ INTENTS: list[Intent] = [
         r"^\s*say\s+(?!the\s+time|the\s+date|hello|hi)\s*.+$",
     ), h_announce),
     Intent("note.add", compile_all(
-        r"^\s*(?:note|remember|write down)\s+(?:that\s+)?(.+)$",
+        r"^\s*(?:note|write down)\s+(?:that\s+)?(.+)$",
         r"\b(?:make|take|add)\s+a\s+note\b",
     ), h_note_add),
     Intent("note.list", compile_all(
@@ -6983,6 +7111,7 @@ INTENTS: list[Intent] = [
     Intent(
         "facts.remember",
         compile_all(
+            r"^\s*(?:remember|keep in mind|ricorda)\b",
             r"\b(?:remember|keep in mind|ricorda)\b.*\bmy\b",
             r"\bmy\s+\w+(?:\s+\w+)?\s+(?:is|are)\b",
             r"\bi\s+(?:like|love|prefer)\b",
@@ -7277,6 +7406,54 @@ def friendly_error(exc: Exception) -> str:
 
 NON_MUSIC_WORDS = {"game", "games", "chess", "movie", "film", "video", "audiobook", "story"}
 
+# A spoken turn is answered by a handler when a handler ran. The cloud model
+# has no tools of its own, so any "I've sent / I've turned on / I've booked" in
+# its text is invented. On 2026-12-15 it answered "I've sent that message to
+# Giulia." without touching WhatsApp: the user then believed a message had gone
+# out. Rewrite such replies instead of speaking them.
+CLAIMED_ACTION = re.compile(
+    r"\bi(?:'ve|â€™ve| have)?\s+(?:just\s+)?(?:already\s+)?"
+    r"(?:sent|scheduled|set|created|added|booked|ordered|bought|paid|emailed|"
+    r"called|texted|messaged|turned|switched|opened|closed|started|stopped|"
+    r"deleted|removed|cancell?ed|posted|shared|muted|unmuted|whatsapped)\b",
+    re.IGNORECASE,
+)
+
+ACTION_RULES = (
+    "\nNever claim you sent a message, booked, ordered, paid, scheduled or "
+    "switched anything: you have no tools of your own. Local command handlers "
+    "act and answer before a question reaches you. If you did not run an "
+    "action, say briefly what the user can ask you to do instead."
+)
+
+
+def honest_action_reply(answer: str) -> Optional[str]:
+    """Replacement for an LLM reply that claims an action nobody performed."""
+    if not CLAIMED_ACTION.search(str(answer or "")):
+        return None
+    if re.search(r"\b(?:whatsapp|messag|texted|sent)\b", answer, re.IGNORECASE):
+        return ("I haven't sent anything: I can only do that when you ask me "
+                "directly. Try: send a WhatsApp to Giulia saying hello.")
+    return ("I haven't changed anything: I can only do that when you ask me "
+            "directly, for example: turn on the kitchen light.")
+
+
+def known_devices_hint(ctx: "Context") -> str:
+    """Say which device names actually work instead of pointing at a JSON file.
+
+    "Turn on the great support" (a misheard phrase) used to answer "Add its
+    local key to iot_keys.json", which is not something a living-room
+    assistant should say out loud.
+    """
+    names: list[str] = []
+    if ctx.iot is not None and getattr(ctx.iot, "enabled", False):
+        names = [str(item.get("name") or "").strip() for item in (ctx.iot.ready or [])]
+    names = [name for name in names if name][:6]
+    if names:
+        return " I can switch: " + ", ".join(names) + "."
+    return (" No local devices are set up yet, so tell Ricky to add their keys "
+            "to iot_keys.json.")
+
 # Spoken home-control phrases that reached the LLM because no backend matched.
 # The LLM must never answer these on its own: it would claim it flipped a switch.
 HOME_CONTROL = re.compile(
@@ -7354,6 +7531,38 @@ class Router:
         if kind == "clarify":
             return len(clean.split()) > 8 or bool(NEW_TURN.match(clean))
         return False
+
+    def _live_pending(self) -> Optional[dict[str, Any]]:
+        """The pending question, or None once it has expired."""
+        pending = self.ctx.pending
+        if not pending:
+            return None
+        if float(pending.get("expires") or 0) <= time.monotonic():
+            self.ctx.pending = None
+            return None
+        return pending
+
+    async def resolve_confirmation(self, clean: str) -> Optional[Reply]:
+        """Let a bare yes/no answer Olive's own question before "no" closes.
+
+        CLOSE_COMMAND reads a bare "no" as "end the conversation". It used to
+        be checked before the pending question, so answering the WhatsApp
+        confirmation with "no" closed the thread and left the message pending.
+        """
+        pending = self._live_pending()
+        if not pending:
+            return None
+        if str(pending.get("kind") or "") not in CONFIRM_FIRST_KINDS:
+            return None
+        if not (BARE_YES.match(clean) or BARE_NO.match(clean)):
+            return None
+        reply = await self._resolve_pending(clean, pending)
+        if reply is None:
+            return None
+        self.ctx.pending = None
+        log.info("pending %s answered by %r -> %r", pending.get("kind"),
+                 clean[:60], reply.text[:80])
+        return reply
 
     async def _resolve_pending(self, text: str, pending: dict[str, Any]) -> Optional[Reply]:
         """Answer a clarification the previous turn asked for."""
@@ -7433,7 +7642,7 @@ class Router:
             if not body:
                 return None
             contact = str(pending.get("contact") or "")
-            return await _wa_deliver(self.ctx, contact, body, contact)
+            return await wa_resolve_and_confirm(self.ctx, contact, body)
         if kind == "whatsapp":
             if NEGATIVE.match(text):
                 return Reply("Okay.", intent="clarify.cancel")
@@ -7456,9 +7665,21 @@ class Router:
                         break
             if chosen is None:
                 return Reply(str(pending.get("asked") or "Which contact?"), intent="whatsapp.send")
-            return await _wa_deliver(self.ctx,
-                                     chosen.get("id") or chosen.get("number") or "",
-                                     str(pending.get("body") or ""), wa_display(chosen))
+            return _wa_confirm(self.ctx,
+                               str(chosen.get("id") or chosen.get("number") or ""),
+                               str(pending.get("body") or ""), wa_display(chosen))
+        if kind == "whatsapp.confirm":
+            answer = normalise(text)
+            if NEGATIVE.match(answer):
+                return Reply("Okay, I won't send it.", intent="whatsapp.send")
+            if AFFIRMATIVE.match(answer):
+                return await _wa_deliver(
+                    self.ctx, str(pending.get("target") or ""),
+                    str(pending.get("body") or ""),
+                    str(pending.get("display") or "the contact"))
+            # Anything else is not a yes: never send on an ambiguous answer.
+            return Reply("Okay, I cancelled that message. Ask me again when you "
+                         "want to send it.", intent="whatsapp.send")
         if kind == "voice.name":
             name = re.sub(r"\s+", " ", str(text or "")).strip(" .!?")
             if not name or NEGATIVE.match(name):
@@ -7499,6 +7720,12 @@ class Router:
         if FASTPATH_PREFIX in text:
             return Reply(text.split(FASTPATH_PREFIX, 1)[1].strip(), speak="pipeline", intent="fastpath")
 
+        # Answer Olive's own pending yes/no question before the generic "no"
+        # close command can swallow it.
+        early = await self.resolve_confirmation(clean)
+        if early is not None:
+            return early
+
         # "Stop!" must silence a ringing timer before anything else, including
         # the Music Assistant / radio paths and any pending clarification.
         if STOP_COMMAND.match(clean):
@@ -7507,6 +7734,7 @@ class Router:
 
         if CLOSE_COMMAND.match(clean):
             log.info("intent=close text=%r", clean[:80])
+            self.ctx.pending = None   # a closed thread answers nothing
             if self.ctx.settings.memory_enabled and self.ctx.memory:
                 self.ctx.memory.absorb(self.ctx.conversation.drain())
             else:
@@ -7768,7 +7996,7 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
         if reply is None:
             # Unmatched speech still deserves an answer: use the same
             # intent-then-LLM chain as the chat endpoint.
-            spoken = await answer(text)
+            spoken = await answer(text, source="api")
             if not spoken:
                 return web.json_response({"handled": False, "text": text}, status=404)
             note_spoken(spoken)
@@ -7858,6 +8086,7 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
         if not settings.llm_url:
             return None
         system = settings.system_prompt
+        system += ACTION_RULES
         if SELF_BRIEF:
             system += "\n\n" + SELF_BRIEF
         if _looks_italian(text) or settings.language.startswith("it"):
@@ -7916,6 +8145,11 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
                     continue
                 log.info("llm %s answered in %.1fs (%d chars)", name,
                          time.monotonic() - started, len(answer))
+                honest = honest_action_reply(answer)
+                if honest:
+                    log.warning("LLM claimed an action it cannot perform: %r",
+                                answer[:120])
+                    return honest
                 return answer.strip()
             except Exception as exc:
                 log.error("LLM %s request failed: %s; trying next model", name, exc)
@@ -7925,7 +8159,8 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
 
     router.llm_answer = llm_answer
 
-    async def answer(text: str, extra_history: Optional[list[dict[str, str]]] = None) -> str:
+    async def answer(text: str, extra_history: Optional[list[dict[str, str]]] = None,
+                     source: str = "voice") -> str:
         convo = ctx.conversation
         clean = normalise(text)
 
@@ -7935,7 +8170,11 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
             log.info("memory absorbed %d topic(s) from the expired thread", added)
 
         # 0. The microphone sometimes hears the speaker's own announcement.
-        if text.strip():
+        #    Text posted to /command by a dashboard or script never comes from
+        #    the mic, so it is exempt: on 2026-12-16 an API question was
+        #    dropped with a 404 because Olive was still speaking the previous
+        #    answer.
+        if source == "voice" and text.strip():
             if is_noise_transcript(text):
                 log.info("ignoring ASR noise: %r", text[:70])
                 return ""
@@ -7990,7 +8229,18 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
                      ctx.follow_up_depth)
             return LISTENING_LINE
 
-        # 2. "Stop" / "Alexa stop": a ringing timer, an announcement or music
+        # 2. A bare yes/no while Olive waits for one answers the question; it
+        #    must not fall into "no" -> close the conversation.
+        early = await router.resolve_confirmation(clean)
+        if early is not None and early.text:
+            convo.append("user", text)
+            convo.append("assistant", early.text)
+            ctx.last_intent = early.intent
+            log.info("confirmation answered first: %r -> %r", clean[:60],
+                     early.text[:80])
+            return early.text
+
+        # 2b. "Stop" / "Alexa stop": a ringing timer, an announcement or music
         # must be silenced before this can mean "end the conversation".
         if STOP_COMMAND.match(clean):
             convo.append("user", text)
@@ -8009,10 +8259,11 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
                 return said
             # Nothing was playing: fall through to closing the thread.
 
-        # 2b. Explicit "that's all" closes the thread.
+        # 2c. Explicit "that's all" closes the thread.
         if CLOSE_COMMAND.match(clean) or clean in {
                 "stop", "stop listening", "never mind", "nevermind"}:
             convo.append("user", text)
+            ctx.pending = None
             if settings.memory_enabled and ctx.memory:
                 ctx.memory.absorb(convo.drain())
             else:
@@ -8050,11 +8301,11 @@ def make_app(settings: Settings, router: Router, ctx: Context) -> web.Applicatio
             if ctx.ha.enabled and not local:
                 refusal = "I couldn't find that device in Home Assistant."
             elif not local:
-                refusal = ("I can't control that light yet. Add its local key to "
-                           "iot_keys.json and I can switch it offline.")
+                refusal = ("I can't control that device yet. No local devices "
+                           "are set up on the hub.")
             else:
-                refusal = ("I couldn't find that light. Use the name you gave it "
-                           "in iot_keys.json.")
+                refusal = ("I couldn't find that device."
+                           + known_devices_hint(ctx))
             ctx.last_intent = "home.unavailable"
             convo.append("user", text)
             convo.append("assistant", refusal)
@@ -8544,29 +8795,53 @@ async def run(settings: Optional[Settings] = None) -> None:
                                     max_turns=settings.conversation_turns)
 
     async def whatsapp_watchdog() -> None:
-        """Recover a wedged WhatsApp bridge (stale Chromium profile)."""
+        """Recover a wedged WhatsApp bridge (stale Chromium profile).
+
+        An automatic restart only helps a bridge this process can stop. When
+        another process owns the Chromium profile (a bridge started elevated,
+        or a second copy) the restart cannot succeed, so say so once and stop
+        retrying: on 2026-12-15/16 this loop relaunched the helper every 135 s
+        all night without changing anything. Genuine stuck states back off
+        5, 10, 20 then 30 minutes instead of every two minutes.
+        """
         misses = 0
+        delay = 0.0
+        retry_at = 0.0
         while True:
             await asyncio.sleep(45)
             try:
                 state = await whatsapp_bridge.status(http)
             except Exception:
                 state = {"ok": False}
-            if state.get("ok") and str(state.get("status")) == "ready":
-                misses = 0
+            status = str(state.get("status") or "")
+            if state.get("ok") and status == "ready":
+                if delay or misses:
+                    log.info("WhatsApp bridge is ready again")
+                misses, delay, retry_at = 0, 0.0, 0.0
                 continue
-            if str(state.get("status") or "") in ("qr", "auth_failure"):
+            if status in ("qr", "auth_failure"):
                 misses = 0  # the user must scan; a restart would not help
                 continue
+            error = str(state.get("lastError") or state.get("error") or "")
+            if "already running" in error or "EBUSY" in error:
+                if time.monotonic() >= retry_at:
+                    log.warning(
+                        "WhatsApp bridge profile is locked by another process; "
+                        "run fix-whatsapp-bridge.ps1 as administrator. "
+                        "Not retrying for an hour.")
+                    retry_at = time.monotonic() + 3600.0
+                continue
             misses += 1
-            if misses < 3:
+            if misses < 3 or time.monotonic() < retry_at:
                 continue
             log.warning("WhatsApp bridge stuck (%s); restarting it",
-                        state.get("status") or state.get("error"))
+                        status or error or "no response")
             try:
                 await whatsapp_bridge.restart(http)
             except Exception as exc:
                 log.warning("WhatsApp bridge restart failed: %s", exc)
+            delay = 300.0 if delay < 300.0 else min(delay * 2.0, 1800.0)
+            retry_at = time.monotonic() + delay
             misses = 0
 
     asyncio.create_task(whatsapp_watchdog())
