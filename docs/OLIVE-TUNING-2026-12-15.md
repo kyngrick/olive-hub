@@ -318,3 +318,100 @@ suite total **114 passed** (same six legacy `src/olive` files ignored).
 * Camera live video: needs the four `CAMERA_*` values and the
   `cloudplus_live` module.
 * Wake word: still blocked by LibreEcho OS 0.14.5 (section 4).
+
+## 9. Music library, playlists and WhatsApp verified (2026-12-16, later)
+
+### 9.1 WhatsApp bridge: locked profile, then a real send
+
+The bridge kept reporting `The browser is already running for
+...\session9\session-olive-hub`. The lock was held by the Chromium group that
+the old elevated bridge started at 10:09; a non-elevated process cannot stop
+it. `fix-whatsapp-bridge.ps1` was run elevated: it stopped the whole group,
+cleared `DevToolsActivePort`/`CrashpadMetrics-active.pma`, restarted the bridge
+headless and reported `/health` = `ready` without a new QR scan.
+
+`start-whatsapp-bridge.ps1` now defaults to `BRIDGE_HEADLESS=1`. A headed
+Chrome launched from a detached, windowless process exits at once with
+`Failed to launch the browser process: Code: 0`; set `OLIVE_BRIDGE_HEADED=1`
+only for a manual desktop start.
+
+End-to-end send through the hub, not the bridge directly:
+
+```
+request  send a whatsapp message to +39 3xx xxx xxxx saying ...
+reply    Send "olive test successful, ..." to plus three nine, ... on WhatsApp?
+confirm  yes
+reply    Sent on WhatsApp to plus three nine, ... It said: olive test successful, ...
+bridge   {"ok":true,"status":"ready","sent":1}
+```
+
+"Sent" appears only because the bridge returned a message id.
+
+The message body used to arrive lower-cased: the router matches intents against
+`normalise()` (which lowercases) and the handler read the captured group from
+that lower-cased copy. `h_whatsapp_send()` now re-runs the same pattern on the
+original text when a body was captured, so capitalisation survives.
+
+### 9.2 Songs that play are kept
+
+`music_library.py` (new) copies each track that actually starts playing from
+the 7-day `yt_cache` into `music_library/` and records it in
+`music_index.json`. `yt_proxy_route` serves a kept file when the cache copy has
+been pruned, and `_yt_play_worker` / `_yt_autoplay_worker` check the library
+before downloading, so replaying a kept song needs no network. Writes are
+atomic and the library is gitignored (local media, not source).
+
+The autoplay queue now stores `{videoId, title, artist}` instead of bare ids,
+so tracks that start automatically are kept and can be favourited too.
+
+### 9.3 Named playlists by voice
+
+`music_playlists.json` holds named lists; `music_library.py` provides
+create/add/remove/delete/ensure_favourites/summary. New intents, ordered before
+`music.playlist` so "create a playlist called Giulia" is not read as a genre:
+
+| Say | Intent |
+| --- | --- |
+| create / make a playlist called <name> | `playlist.create` |
+| add this song [to <name>] | `playlist.add` |
+| add <song> to <name> playlist | `playlist.add` |
+| add this to my favourites | `playlist.add` (Favourites) |
+| favourite this song | `music.favourite` |
+| play [my] <name> playlist | `playlist.play` |
+| what's in [my] <name> playlist | `playlist.show` |
+| what playlists do I have | `playlist.list` |
+| what songs have you downloaded | `library.list` |
+| play <song> from the library | `library.play` |
+
+"Play my favourites" prefers the named Favourites playlist and falls back to
+YouTube's liked songs only when the playlist is empty. "Add milk to the
+shopping list" still reaches `shopping.add` (the playlist patterns require
+"song/track", "playlist" or "favourites").
+
+Live via `/command` after a hub restart:
+
+```
+create a playlist called road trip   -> Created the playlist Road Trip.
+what playlists do I have             -> Giulia's Favourites (0 tracks), Road Trip (0 tracks)
+what's in my Giulia's favourites ... -> Giulia's Favourites is empty.
+play my Giulia's favourites playlist -> Giulia's Favourites is empty. Add songs ...
+add this song to road trip           -> Nothing is playing yet. Play a song, then say ...
+```
+
+`Giulia's Favourites` was created with
+`tools/make_giulia_playlist.py`; the tool also takes a name argument for more
+playlists.
+
+### 9.4 Tests
+
+New `tests/test_music_library.py`: 24 tests covering file-name safety,
+keep/index, search, playlist lifecycle, voice-phrase routing (including that
+shopping and knowledge questions are not hijacked) and the handlers. Suite
+total **138 passed** (six legacy `src/olive` files still ignored).
+
+### 9.5 Still open
+
+* Hear one real song play through the new path to confirm the copy into
+  `music_library/` (the mechanism is unit-tested; the speaker run is pending).
+* Camera live video and the custom wake word are unchanged from 8.7.
+

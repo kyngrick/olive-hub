@@ -80,6 +80,7 @@ except Exception:  # keep the hub usable if the file is missing
     rockscan = None
 from messenger import send_telegram
 from music_catalog import MusicCatalog
+import music_library
 from memory import PermanentMemory
 from memory import _note_ok as memory_note_ok
 from news import search_news
@@ -2195,10 +2196,16 @@ def yt_proxy_url(video_id: str) -> str:
 
 async def yt_proxy_route(request: web.Request) -> web.Response:
     video_id = str(request.match_info.get("token") or "")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) or ytmusic_source is None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
         return web.Response(status=404)
-    path = os.path.join(ytmusic_source.CACHE_DIR, video_id + ".mp3")
-    if not os.path.isfile(path):
+    path = ""
+    if ytmusic_source is not None:
+        path = os.path.join(ytmusic_source.CACHE_DIR, video_id + ".mp3")
+    if not (path and os.path.isfile(path)):
+        # A song kept in the permanent library outlives the 7-day download
+        # cache, so playlists keep working after the cache is pruned.
+        path = music_library.path_for(video_id)
+    if not (path and os.path.isfile(path)):
         return web.Response(status=404)
     log.info("yt: serving %s", video_id)
     with open(path, "rb") as handle:
@@ -4883,7 +4890,19 @@ async def wa_resolve_and_confirm(ctx: Context, contact: str, body: str) -> Reply
 
 
 async def h_whatsapp_send(text: str, match, ctx: Context) -> Reply:
+    # The router matches intents against a lower-cased copy, so its groups lose
+    # the message's capitalisation ("Olive test" -> "olive test"). Re-run the
+    # same pattern on the original text when a body was captured.
     groups = match.groupdict() if match else {}
+    if match is not None and groups.get("body"):
+        try:
+            fresh = match.re.search(text)
+        except Exception:
+            fresh = None
+        if fresh is not None:
+            fresh_groups = fresh.groupdict()
+            if fresh_groups.get("body"):
+                groups = fresh_groups
     contact = str(groups.get("contact") or "").strip(" ,.")
     contact = re.sub(r"\s+(?:too|also|please)$", "", contact, flags=re.IGNORECASE).strip(" ,.")
     body = wa_message_from(str(groups.get("body") or ""))
@@ -5077,6 +5096,9 @@ _YT_QUEUE: dict[str, Any] = {"tracks": [], "pos": 0, "active": False, "epoch": 0
 _YT_DEVICE: Any = None
 _YT_RADIO: Any = None
 _YT_LAST_VIDEO = ""
+# Title and artist of the track that actually started playing. "Add this song
+# to my favourites" needs them; a bare video id is not enough to speak.
+_YT_LAST_TRACK: dict[str, str] = {"videoId": "", "title": "", "artist": ""}
 
 
 def stop_yt_autoplay() -> None:
@@ -5110,13 +5132,21 @@ async def _yt_autoplay_worker(epoch: int) -> None:
         if pos >= len(tracks):
             stop_yt_autoplay()
             return
-        video_id = tracks[pos]
+        item = tracks[pos]
+        if isinstance(item, dict):
+            video_id = str(item.get("videoId") or "")
+            title = str(item.get("title") or "Unknown")
+            artist = str(item.get("artist") or "Unknown")
+        else:  # an older queue entry is only the id
+            video_id, title, artist = str(item or ""), "Unknown", "Unknown"
         _YT_QUEUE["pos"] = pos + 1
-        try:
-            path = await asyncio.to_thread(ytmusic_source.download, video_id)
-        except Exception as exc:
-            log.debug("yt autoplay download failed: %s", exc)
-            path = ""
+        path = music_library.path_for(video_id)
+        if not path:
+            try:
+                path = await asyncio.to_thread(ytmusic_source.download, video_id)
+            except Exception as exc:
+                log.debug("yt autoplay download failed: %s", exc)
+                path = ""
         if not path:
             continue
         # "Stop the music" may have arrived while the download was running.
@@ -5124,6 +5154,7 @@ async def _yt_autoplay_worker(epoch: int) -> None:
             return
         global _YT_LAST_VIDEO
         _YT_LAST_VIDEO = video_id
+        _YT_LAST_TRACK.update(videoId=video_id, title=title, artist=artist)
         word = f"ytq-{int(time.time())}"
         try:
             await _YT_RADIO.add({"word": word, "name": "YouTube Music queue",
@@ -5133,15 +5164,19 @@ async def _yt_autoplay_worker(epoch: int) -> None:
             log.debug("yt autoplay failed: %s", exc)
             stop_yt_autoplay()
             return
+        background(asyncio.to_thread(music_library.keep, video_id, title, artist, path))
         idle = 0
 
 
 def start_yt_autoplay(tracks: list[dict[str, Any]]) -> None:
     stop_yt_autoplay()
-    videos = [str(t.get("videoId") or "") for t in tracks if t.get("videoId")]
-    if len(videos) < 2:
+    rows = [{"videoId": str(t.get("videoId") or ""),
+             "title": str(t.get("title") or "Unknown"),
+             "artist": str(t.get("artist") or "Unknown")}
+            for t in tracks if t.get("videoId")]
+    if len(rows) < 2:
         return
-    _YT_QUEUE.update(tracks=videos[:12], pos=1, active=True)
+    _YT_QUEUE.update(tracks=rows[:12], pos=1, active=True)
     asyncio.create_task(_yt_autoplay_worker(int(_YT_QUEUE["epoch"])))
 
 
@@ -5151,15 +5186,21 @@ async def _yt_play_worker(ctx: "Context", rows: list[dict[str, Any]], *,
     global _YT_LAST_VIDEO
     for track in rows[:2]:
         video_id = str(track.get("videoId") or "")
-        try:
-            path = await asyncio.wait_for(
-                asyncio.to_thread(ytmusic_source.download, video_id), timeout=60)
-        except asyncio.TimeoutError:
-            log.warning("ytmusic download of %s timed out after 60s", video_id)
-            path = ""
-        except Exception as exc:
-            log.warning("ytmusic download of %s failed: %s", video_id, exc)
-            path = ""
+        title = str(track.get("title") or "Unknown")
+        artist = str(track.get("artist") or "Unknown")
+        # Prefer the permanent library copy: playlists then work even after the
+        # 7-day download cache has been pruned, with no network round trip.
+        path = music_library.path_for(video_id)
+        if not path:
+            try:
+                path = await asyncio.wait_for(
+                    asyncio.to_thread(ytmusic_source.download, video_id), timeout=60)
+            except asyncio.TimeoutError:
+                log.warning("ytmusic download of %s timed out after 60s", video_id)
+                path = ""
+            except Exception as exc:
+                log.warning("ytmusic download of %s failed: %s", video_id, exc)
+                path = ""
         if not path:
             continue
         label = f"{track.get('artist', '')} - {track.get('title', '')}".strip(" -")
@@ -5168,6 +5209,8 @@ async def _yt_play_worker(ctx: "Context", rows: list[dict[str, Any]], *,
                                         "title": track.get("title", ""),
                                         "source": "ytmusic"}):
             _YT_LAST_VIDEO = video_id
+            _YT_LAST_TRACK.update(videoId=video_id, title=title, artist=artist)
+            background(asyncio.to_thread(music_library.keep, video_id, title, artist, path))
             if autoplay:
                 start_yt_autoplay(rows)
             return Reply(f"Playing {label} from your YouTube Music account "
@@ -5805,6 +5848,16 @@ async def h_music_similar(text: str, match, ctx: Context) -> Reply:
 
 
 async def h_music_liked(text: str, match, ctx: Context) -> Reply:
+    # Giulia's named "favourites" playlist wins over YouTube's own liked songs:
+    # it is the list she builds by voice, so "play my favourites" must play it.
+    if re.search(r"\bfavourites?\b", text, re.I):
+        rows = music_library.get(music_library.DEFAULT_FAVOURITES)
+        if rows:
+            reply = await _play_yt_tracks(
+                ctx, rows, shuffle=bool(re.search(r"\bshuffle\b", text, re.I)),
+                announce="Your favourites", intent="music.liked")
+            if reply is not None:
+                return reply
     if not _yt_ready():
         return Reply("Liked songs need YouTube Music set up on this computer.",
                      intent="music.liked")
@@ -5818,6 +5871,154 @@ async def h_music_liked(text: str, match, ctx: Context) -> Reply:
         announce="Your liked songs", intent="music.liked")
     return reply or Reply("I couldn't load your liked songs right now.",
                           intent="music.liked")
+
+
+# ------------------------------------------------------- library & playlists
+def _matching_name(match) -> str:
+    if not match:
+        return ""
+    return str(match.groupdict().get("name") or "").strip(" .!?")
+
+
+def _track_row(row: dict[str, Any]) -> dict[str, str]:
+    return {"videoId": str(row.get("videoId") or ""),
+            "title": str(row.get("title") or "Unknown"),
+            "artist": str(row.get("artist") or "Unknown")}
+
+
+def _track_label(track: dict[str, Any]) -> str:
+    title = str(track.get("title") or "Unknown")
+    artist = str(track.get("artist") or "")
+    return f"{title} by {artist}" if artist and artist != "Unknown" else title
+
+
+async def h_playlist_create(text: str, match, ctx: Context) -> Reply:
+    name = _matching_name(match)
+    if not name:
+        return Reply("What should I call the new playlist?",
+                     intent="playlist.create")
+    _ok, message = music_library.create(name)
+    return Reply(message, intent="playlist.create")
+
+
+async def h_playlist_add(text: str, match, ctx: Context) -> Reply:
+    groups = match.groupdict() if match else {}
+    name = str(groups.get("name") or "").strip(" .!?")
+    song = str(groups.get("song") or "").strip(" .!?")
+    if not name:
+        return Reply("Which playlist should I add it to?", intent="playlist.add")
+    track: Optional[dict[str, Any]] = None
+    named = bool(song) and not re.fullmatch(r"(?:this|that|the current|it)", song, re.I)
+    if not named:
+        track = dict(_YT_LAST_TRACK) if _YT_LAST_TRACK.get("videoId") else None
+    else:
+        if not _yt_ready():
+            return Reply("Finding a song by name needs YouTube Music set up "
+                         "on this computer.", intent="playlist.add")
+        try:
+            rows = await asyncio.to_thread(ytmusic_source.search, song, 1)
+        except Exception as exc:
+            log.debug("playlist add search failed: %s", exc)
+            rows = []
+        if rows:
+            track = _track_row(rows[0])
+    if track is None:
+        if named:
+            return Reply(f"I couldn't find {song} on YouTube Music.",
+                         intent="playlist.add")
+        return Reply(f"Nothing is playing yet. Play a song, then say: add this "
+                     f"song to {name}.", intent="playlist.add")
+    _ok, message = music_library.add(name, track)
+    return Reply(message, intent="playlist.add")
+
+
+async def h_favourite_track(text: str, match, ctx: Context) -> Reply:
+    if not _YT_LAST_TRACK.get("videoId"):
+        return Reply("Play the song first, then say: favourite this song.",
+                     intent="music.favourite")
+    name = music_library.ensure_favourites()
+    _ok, message = music_library.add(name, dict(_YT_LAST_TRACK))
+    return Reply(message, intent="music.favourite")
+
+
+async def h_playlist_play(text: str, match, ctx: Context) -> Reply:
+    name = _matching_name(match)
+    if not name:
+        return Reply("Which playlist should I play?", intent="playlist.play")
+    rows = music_library.get(name)
+    label = music_library.pretty_name(music_library.clean_name(name))
+    if not rows:
+        if not music_library.exists(name):
+            return Reply(f"I don't have a playlist called {label}.",
+                         intent="playlist.play")
+        return Reply(f"{label} is empty. Add songs by saying: add this song "
+                     f"to {label}.", intent="playlist.play")
+    reply = await _play_yt_tracks(
+        ctx, rows, shuffle=bool(re.search(r"\bshuffle\b", text, re.I)),
+        announce=label, intent="playlist.play")
+    return reply or Reply(f"I couldn't play {label} right now.",
+                          intent="playlist.play")
+
+
+async def h_playlist_list(text: str, match, ctx: Context) -> Reply:
+    summary = music_library.summary()
+    if not summary:
+        return Reply("You don't have any playlists yet. Say: create a playlist "
+                     "called Sunday reggae.", intent="playlist.list")
+    parts = [f"{entry['name']} ({entry['count']} track"
+             f"{'' if entry['count'] == 1 else 's'})"
+             for entry in summary.values()]
+    return Reply("Playlists: " + ", ".join(parts) + ".", intent="playlist.list")
+
+
+async def h_playlist_show(text: str, match, ctx: Context) -> Reply:
+    name = _matching_name(match)
+    if not name:
+        return await h_playlist_list(text, match, ctx)
+    rows = music_library.get(name)
+    label = music_library.pretty_name(music_library.clean_name(name))
+    if not rows:
+        if not music_library.exists(name):
+            return Reply(f"I don't have a playlist called {label}.",
+                         intent="playlist.show")
+        return Reply(f"{label} is empty.", intent="playlist.show")
+    titles = [_track_label(track) for track in rows[:8]]
+    more = f" and {len(rows) - 8} more" if len(rows) > 8 else ""
+    return Reply(f"{label} has {len(rows)} track"
+                 f"{'' if len(rows) == 1 else 's'}: "
+                 + "; ".join(titles) + more + ".", intent="playlist.show")
+
+
+async def h_library_list(text: str, match, ctx: Context) -> Reply:
+    rows = music_library.tracks()
+    if not rows:
+        return Reply("My music library is empty. Play a song and I'll keep it.",
+                     intent="library.list")
+    size_mb = music_library.total_bytes() / (1024 * 1024)
+    newest = "; ".join(_track_label(track) for track in rows[:3])
+    return Reply(f"{len(rows)} song{'' if len(rows) == 1 else 's'} in the "
+                 f"library ({size_mb:.0f} megabytes). Newest: {newest}.",
+                 intent="library.list")
+
+
+async def h_library_play(text: str, match, ctx: Context) -> Reply:
+    groups = match.groupdict() if match else {}
+    query = str(groups.get("query") or "").strip()
+    if re.fullmatch(r"(?:some\s+|a\s+|any\s+)?(?:songs?|tracks?|music|something|anything|"
+                    r"a\s+song|some\s+music)", query, re.I):
+        query = ""
+    rows = music_library.tracks(query, limit=20)
+    if not rows:
+        if query:
+            return Reply(f"I don't have {query} in the music library.",
+                         intent="library.play")
+        return Reply("My music library is empty. Play a song and I'll keep it.",
+                     intent="library.play")
+    reply = await _play_yt_tracks(
+        ctx, rows, shuffle=bool(re.search(r"\bshuffle\b", text, re.I)),
+        announce="From your library", intent="library.play")
+    return reply or Reply("I couldn't play that from the library right now.",
+                          intent="library.play")
 
 
 async def h_music_taste(text: str, match, ctx: Context) -> Reply:
@@ -6674,6 +6875,60 @@ INTENTS: list[Intent] = [
     Intent("music.pause", compile_all(r"\b(pause|pausa|metti in pausa)\b"), h_pause_music),
     Intent("music.resume", compile_all(r"\b(resume|riprendi|continua)\b.*\b(music|musica|radio)\b|\bresume\b"), h_resume_music),
     Intent("music.status", compile_all(r"\b(what'?s playing|now playing|che cosa (suona|stai suonando)|cosa stai suonando)\b"), h_now_playing),
+    # Named playlists and the permanent library. These must come before
+    # music.playlist (which builds a radio playlist from a genre), otherwise
+    # "create a playlist called Giulia" would be treated as a genre request.
+    Intent("playlist.create", compile_all(
+        r"\b(?:create|make|start|set up)\s+(?:me\s+)?(?:a\s+)?(?:new\s+)?playlist\s+"
+        r"(?:called|named)\s+(?P<name>.+)$",
+        r"\b(?:create|make|start|set up)\s+(?:me\s+)?(?:a\s+)?(?:new\s+)?(?:called|named)\s+"
+        r"(?P<name>.+?)\s+playlist\b",
+        r"\b(?:crea|fammi)\s+(?:una\s+)?playlist\s+(?:chiamata|di nome)\s+(?P<name>.+)$",
+    ), h_playlist_create),
+    Intent("playlist.add", compile_all(
+        r"\badd\s+(?P<song>this|that|the current)\s+(?:song|track|one)\s+to\s+"
+        r"(?:my\s+|the\s+)?(?!shopping\b)(?P<name>.+?)(?:\s+playlist)?$",
+        r"\badd\s+it\s+to\s+(?:my\s+|the\s+)?(?!shopping\b)(?P<name>.+?)(?:\s+playlist)?$",
+        r"\badd\s+(?P<song>.+?)\s+to\s+(?P<name>.+?)\s+playlist\b",
+        r"\badd\s+(?P<song>.+?)\s+to\s+(?P<name>(?:my\s+)?(?:favourites?|favorites?))\b",
+        r"\b(?:aggiungi|metti)\s+questa\s+canzone\s+(?:a|alla|nella)\s+(?P<name>.+)$",
+    ), h_playlist_add),
+    Intent("music.favourite", compile_all(
+        r"\b(?:favourite|favorite|save)\s+(?:this|that|the current)\s+(?:song|track|one)\b",
+        r"\b(?:aggiungi|salva)\s+questa\s+canzone\s+(?:ai|nei)\s+preferiti\b",
+    ), h_favourite_track),
+    Intent("playlist.show", compile_all(
+        r"\bwhat'?s\s+in\s+(?:the\s+|my\s+)?(?P<name>.+?)\s+playlist\b",
+        r"\bwhat'?s\s+in\s+(?:the\s+|my\s+)?playlist\s+(?P<name>.+)$",
+        r"\bshow\s+(?:me\s+)?(?:the\s+|my\s+)?(?P<name>.+?)\s+playlist\b",
+        r"\bshow\s+(?:me\s+)?(?:the\s+|my\s+)?playlist\s+(?P<name>.+)$",
+    ), h_playlist_show),
+    Intent("playlist.list", compile_all(
+        r"\b(?:what|which|list|show)\b.*\bplaylists?\b\s*"
+        r"(?:do i have|have i got|are there)?\s*$",
+        r"\blist\s+(?:my\s+)?playlists\b",
+        r"\b(?:che|quali)\s+playlist\b",
+    ), h_playlist_list),
+    Intent("playlist.play", compile_all(
+        r"\bplay\s+(?:the\s+|my\s+)?playlist\s+(?P<name>.+)$",
+        r"\bplay\s+(?:the\s+|my\s+)?(?P<name>.+?)\s+playlist\b",
+        r"\b(?:metti|riproduci)\s+(?:la\s+)?playlist\s+(?P<name>.+)$",
+    ), h_playlist_play),
+    Intent("library.play", compile_all(
+        r"\bplay\s+(?:something|anything|a song)\s+from\s+(?:the\s+|your\s+)?"
+        r"(?:music\s+)?library\b",
+        r"\bplay\s+(?P<query>.+?)\s+from\s+(?:the\s+|your\s+)?(?:music\s+)?library\b",
+        r"\bplay\s+(?:from\s+)?(?:the\s+|your\s+)?(?:music\s+)?library\b",
+    ), h_library_play),
+    Intent("library.list", compile_all(
+        r"\bwhat\s+(?:songs?|tracks?|music)?\s*(?:have|did)\s+you\s+"
+        r"(?:download(?:ed)?|save(?:d)?|keep|kept)\b",
+        r"\b(?:list|show)\s+(?:me\s+)?(?:the\s+|your\s+)?(?:downloaded|saved)\s+"
+        r"(?:songs?|tracks?|music)\b",
+        r"\bwhat'?s\s+in\s+(?:your|the)\s+(?:music\s+)?library\b",
+        r"\blist\s+(?:the\s+|your\s+)?(?:music\s+)?library\b",
+        r"\bhow\s+many\s+(?:songs?|tracks?)\s+(?:have\s+you\s+)?(?:downloaded|got|kept)\b",
+    ), h_library_list),
     Intent(
         "music.playlist",
         compile_all(
