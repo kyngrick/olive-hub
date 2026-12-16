@@ -380,6 +380,8 @@ create/add/remove/delete/ensure_favourites/summary. New intents, ordered before
 | play [my] <name> playlist | `playlist.play` |
 | what's in [my] <name> playlist | `playlist.show` |
 | what playlists do I have | `playlist.list` |
+| remove <song> from <name> playlist | `playlist.remove` |
+| delete <name> playlist | `playlist.delete` |
 | what songs have you downloaded | `library.list` |
 | play <song> from the library | `library.play` |
 
@@ -404,10 +406,11 @@ playlists.
 
 ### 9.4 Tests
 
-New `tests/test_music_library.py`: 24 tests covering file-name safety,
-keep/index, search, playlist lifecycle, voice-phrase routing (including that
-shopping and knowledge questions are not hijacked) and the handlers. Suite
-total **138 passed** (six legacy `src/olive` files still ignored).
+New `tests/test_music_library.py`: 27 tests covering file-name safety,
+keep/index, search, playlist lifecycle (create/add/remove/delete), voice-phrase
+routing (including that shopping and knowledge questions are not hijacked) and
+the handlers. Suite total **141 passed** (six legacy `src/olive` files still
+ignored).
 
 ### 9.5 Still open
 

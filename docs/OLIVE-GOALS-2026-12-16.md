@@ -44,14 +44,14 @@ TV run is still pending.
    default, and a full confirmed send to Ricky's own number.
 2. Message capitalisation preserved (the router used to lower-case the body).
 3. `music_library.py`: keep played tracks, permanent index, named playlists.
-4. Seven new intents (create/add/show/list/play playlist, favourite, library
-   list/play) placed before the genre-playlist intent so they are not
-   misread.
+4. Seven new intents (create/add/show/list/play/remove/delete playlist,
+   favourite, library list/play) placed before the genre-playlist intent so
+   they are not misread.
 5. Autoplay queue carries title/artist, so automatically played tracks are
    kept and can be favourited.
 6. Playback prefers the kept file over a fresh download.
 7. `tools/make_giulia_playlist.py`; "Giulia's Favourites" created.
-8. `tests/test_music_library.py` (24 tests). Suite: **138 passed**.
+8. `tests/test_music_library.py` (27 tests). Suite: **141 passed**.
 
 ## 4. Efficiency and robustness: what I would do next
 

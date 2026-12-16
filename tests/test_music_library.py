@@ -120,6 +120,8 @@ def test_summary_reports_counts(library):
     ("what songs have you downloaded", "library.list", None),
     ("play something from the library", "library.play", None),
     ("play shape of you from the library", "library.play", "shape of you"),
+    ("remove song from road trip playlist", "playlist.remove", "road trip"),
+    ("delete the road trip playlist", "playlist.delete", "road trip"),
 ])
 def test_voice_phrases_reach_the_right_intent(phrase, intent, name):
     found, hit = olive_hub.match_command_intents(olive_hub.normalise(phrase), olive_hub.INTENTS)
@@ -132,9 +134,11 @@ def test_voice_phrases_reach_the_right_intent(phrase, intent, name):
 
 def test_shopping_and_knowledge_questions_are_not_hijacked():
     for phrase in ("add milk to the shopping list", "what's in the fridge",
+                   "remove milk from the shopping list",
                    "play music by buju banton", "play some jazz"):
         found, _ = olive_hub.match_command_intents(olive_hub.normalise(phrase), olive_hub.INTENTS)
         assert found is None or found.name not in {"playlist.add", "playlist.show",
+                                                   "playlist.remove", "playlist.delete",
                                                    "library.play", "library.list"}
 
 
@@ -162,6 +166,21 @@ def test_add_this_song_and_favourite_handler(library):
     reply = _run(olive_hub.h_favourite_track("favourite this song", None, None))
     assert "Favourites" in reply.text
     assert music_library.get("Favourites")[0]["videoId"] == "dQw4w9WgXcQ"
+
+
+def test_remove_and_delete_playlist_handlers(library):
+    music_library.add("road trip", _track())
+    hit = SimpleNamespace(groupdict=lambda: {"song": "song", "name": "road trip"})
+    reply = _run(olive_hub.h_playlist_remove(
+        "remove song from road trip playlist", hit, None))
+    assert "Removed" in reply.text
+    assert not music_library.get("road trip")
+
+    hit = SimpleNamespace(groupdict=lambda: {"name": "road trip"})
+    reply = _run(olive_hub.h_playlist_delete(
+        "delete the road trip playlist", hit, None))
+    assert "Deleted the playlist" in reply.text
+    assert not music_library.exists("road trip")
 
 
 def test_play_playlist_uses_the_library_rows(library, monkeypatch):

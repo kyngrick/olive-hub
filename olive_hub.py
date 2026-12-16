@@ -5941,6 +5941,25 @@ async def h_favourite_track(text: str, match, ctx: Context) -> Reply:
     return Reply(message, intent="music.favourite")
 
 
+async def h_playlist_delete(text: str, match, ctx: Context) -> Reply:
+    name = _matching_name(match)
+    if not name:
+        return Reply("Which playlist should I delete?", intent="playlist.delete")
+    _ok, message = music_library.delete(name)
+    return Reply(message, intent="playlist.delete")
+
+
+async def h_playlist_remove(text: str, match, ctx: Context) -> Reply:
+    groups = match.groupdict() if match else {}
+    name = str(groups.get("name") or "").strip(" .!?")
+    song = str(groups.get("song") or "").strip(" .!?")
+    if not name or not song:
+        return Reply("Say: remove <song> from <playlist> playlist.",
+                     intent="playlist.remove")
+    _ok, message = music_library.remove(name, song)
+    return Reply(message, intent="playlist.remove")
+
+
 async def h_playlist_play(text: str, match, ctx: Context) -> Reply:
     name = _matching_name(match)
     if not name:
@@ -6897,6 +6916,16 @@ INTENTS: list[Intent] = [
         r"\b(?:favourite|favorite|save)\s+(?:this|that|the current)\s+(?:song|track|one)\b",
         r"\b(?:aggiungi|salva)\s+questa\s+canzone\s+(?:ai|nei)\s+preferiti\b",
     ), h_favourite_track),
+    Intent("playlist.remove", compile_all(
+        r"\bremove\s+(?P<song>.+?)\s+from\s+(?:the\s+|my\s+)?(?P<name>.+?)\s+playlist\b",
+        r"\bremove\s+(?P<song>.+?)\s+from\s+(?:my\s+)?(?:favourites?|favorites?)\b",
+        r"\b(?:togli|rimuovi)\s+(?P<song>.+?)\s+(?:dalla|da)\s+(?P<name>.+?)\s+playlist\b",
+    ), h_playlist_remove),
+    Intent("playlist.delete", compile_all(
+        r"\b(?:delete|remove|get rid of|drop|cancella|elimina)\s+(?:the\s+|my\s+)?"
+        r"(?P<name>.+?)\s+playlist\b",
+        r"\b(?:delete|remove)\s+(?:the\s+|my\s+)?playlist\s+(?P<name>.+)$",
+    ), h_playlist_delete),
     Intent("playlist.show", compile_all(
         r"\bwhat'?s\s+in\s+(?:the\s+|my\s+)?(?P<name>.+?)\s+playlist\b",
         r"\bwhat'?s\s+in\s+(?:the\s+|my\s+)?playlist\s+(?P<name>.+)$",
